@@ -12,7 +12,7 @@ export interface AudioResult {
   inspection?: boolean; request_id?: string
 }
 export interface Account {
-  account_id: string; name: string; email?: string; enabled: boolean; plan_type?: string
+  account_id: string; name: string; email: string | null; alias: string; enabled: boolean; plan_type?: string
   next_inspection_at_ms?: number
   group_ids: string[]; running: boolean; version: number | null
   state: { results?: Result[]; verdict?: string; inspection_enabled?: boolean; next_at_ms?: number }

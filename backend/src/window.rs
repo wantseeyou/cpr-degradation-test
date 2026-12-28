@@ -1,14 +1,21 @@
 //! 内置时段按暂停开始日和固定 UTC 偏移计算，不浮动。
 //! 兼容模式使用与外部网关 gateway.py 相同的每日浮动算法。
 use crate::state::fault;
-use chrono::{Datelike, Days, NaiveDate, TimeZone, Utc};
 use gateway_plugin_sdk::PluginFault;
 use serde_json::Value;
+use time::{Date, UtcDateTime, macros::date};
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MINUTES: i64 = 24 * 60;
 const BEIJING_OFFSET_MS: i64 = 8 * 60 * MINUTE_MS;
 pub const DEFAULT_JITTER_MINUTES: i64 = 30;
+
+/// 巡检排期和服务时段共用宿主约定的 Unix 毫秒时间。
+pub(crate) fn now_ms() -> i64 {
+    UtcDateTime::now()
+        .unix_timestamp_nanos()
+        .div_euclid(1_000_000) as i64
+}
 
 /// 纯 Rust SHA-256（无额外依赖），与 Python `hashlib.sha256` 逐字节一致
 fn sha256(input: &[u8]) -> [u8; 32] {
@@ -96,16 +103,12 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 }
 
 /// 与 `gateway.py::daily_jitter_minutes` 完全一致：按北京时间日期确定性生成 [-max_jitter, +max_jitter] 分钟偏移
-pub fn daily_jitter_minutes(date: NaiveDate, kind: &str, max_jitter: i64) -> i64 {
+pub fn daily_jitter_minutes(date: Date, kind: &str, max_jitter: i64) -> i64 {
     if max_jitter <= 0 {
         return 0;
     }
-    let key = format!(
-        "cpr-relay-hours:v1:{:04}-{:02}-{:02}:{kind}",
-        date.year(),
-        date.month(),
-        date.day()
-    );
+    // Date 的 ISO 日期与旧网关的 YYYY-MM-DD 一致，保持同日暂停时间不变。
+    let key = format!("cpr-relay-hours:v1:{date}:{kind}");
     let digest = sha256(key.as_bytes());
     let num = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
@@ -127,18 +130,16 @@ fn parse_hhmm(value: &Value) -> Option<i64> {
     (hour < 24 && minute < 60).then_some(i64::from(hour) * 60 + i64::from(minute))
 }
 
-fn beijing_date(at_ms: i64) -> NaiveDate {
+fn beijing_date(at_ms: i64) -> Date {
     let bj_ms = at_ms.saturating_add(BEIJING_OFFSET_MS);
     let secs = bj_ms.div_euclid(1000);
-    Utc.timestamp_opt(secs, 0)
-        .single()
-        .map(|dt| dt.date_naive())
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())
+    UtcDateTime::from_unix_timestamp(secs)
+        .map(|dt| dt.date())
+        .unwrap_or(date!(2026 - 01 - 01))
 }
 
-fn beijing_midnight_utc_ms(date: NaiveDate) -> i64 {
-    let dt = date.and_hms_opt(0, 0, 0).unwrap();
-    Utc.from_utc_datetime(&dt).timestamp_millis() - BEIJING_OFFSET_MS
+fn beijing_midnight_utc_ms(date: Date) -> i64 {
+    date.midnight().as_utc().unix_timestamp() * 1000 - BEIJING_OFFSET_MS
 }
 
 /// 统一的“中转服务 / 自动巡检”时间窗：
@@ -226,7 +227,7 @@ impl InspectionWindow {
     }
 
     /// 返回锚定在北京时间 `date` 当天的具体暂停区间 `[pause_start_ms, pause_end_ms)`（UTC 毫秒）
-    pub fn pause_interval_ms(&self, date: NaiveDate) -> (i64, i64) {
+    pub fn pause_interval_ms(&self, date: Date) -> (i64, i64) {
         let start_offset = daily_jitter_minutes(date, "start", self.jitter_minutes);
         let end_offset = daily_jitter_minutes(date, "end", self.jitter_minutes);
         let midnight = beijing_midnight_utc_ms(date);
@@ -246,13 +247,9 @@ impl InspectionWindow {
             return at_ms;
         }
         let today = beijing_date(at_ms + self.shift_ms);
-        let days = [
-            today.checked_sub_days(Days::new(1)),
-            Some(today),
-            today.checked_add_days(Days::new(1)),
-        ];
+        let days = [today.previous_day(), Some(today), today.next_day()];
         for date in days.into_iter().flatten() {
-            if self.days & (1 << date.weekday().num_days_from_monday()) == 0 {
+            if self.days & (1 << date.weekday().number_days_from_monday()) == 0 {
                 continue;
             }
             let (s, e) = self.pause_interval_ms(date);
@@ -274,8 +271,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn beijing_on(y: i32, mo: u32, d: u32, h: i64, m: i64) -> i64 {
-        let date = NaiveDate::from_ymd_opt(y, mo, d).unwrap();
+    fn beijing_on(y: i32, mo: u8, d: u8, h: i64, m: i64) -> i64 {
+        let date = Date::from_calendar_date(y, mo.try_into().unwrap(), d).unwrap();
         beijing_midnight_utc_ms(date) + (h * 60 + m) * MINUTE_MS
     }
 
@@ -337,7 +334,7 @@ mod tests {
         let mut seen_starts = std::collections::BTreeSet::new();
         let mut seen_ends = std::collections::BTreeSet::new();
         for day in 1..=30 {
-            let date = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+            let date = Date::from_calendar_date(2026, time::Month::December, day).unwrap();
             let so = daily_jitter_minutes(date, "start", 30);
             let eo = daily_jitter_minutes(date, "end", 30);
             assert!((-30..=30).contains(&so));

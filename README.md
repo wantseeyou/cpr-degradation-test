@@ -39,7 +39,7 @@
 
 ## 直接安装
 
-[**下载 Linux 安装包**](https://github.com/Bodada798/cpr-degradation-test/releases/latest) · [构建记录](https://github.com/Bodada798/cpr-degradation-test/actions/workflows/release.yml)
+本分支请使用[从源码安装](#从源码安装)生成的安装包。上游预编译包不包含本分支的修改。
 
 适用基线：CPR v3.70.0 / RPC v9，Linux GNU。在 CPR 所在机器运行 `uname -m` 查看架构：Intel / AMD 64 位选 `x86_64`，ARM64 选 `aarch64`。默认下载以 `community.degradation-test-` 开头的普通包；需要控制 API 才选 `api-hours-` 增强包，详见[内置服务时段](#内置服务时段)。两种包只安装一种。
 
@@ -49,17 +49,17 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.2.0**，不自动继承其他发布者的实例或历史 |
+| 插件 | `community.degradation-test` · **v1.2.1**，不自动继承其他发布者的实例或历史 |
 | 宿主 | Codex Proxy RS `>=3.70.0, <4.0.0`，见 [plugin.json](plugin.json) |
 | 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.70.0/backend/apps/plugin-cli) |
 
 > [!IMPORTANT]
-> v1.2.0 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
+> v1.2.1 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
 
 **1. 获取源码并构建前端。** 管理页依赖宿主提供的 `window.codexProxyPlugin`，不能作为独立网站使用。
 
 ```sh
-git clone https://github.com/Bodada798/cpr-degradation-test.git
+git clone https://github.com/wantseeyou/cpr-degradation-test.git
 cd cpr-degradation-test
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
@@ -166,7 +166,9 @@ python3 test_gateway.py
 
 ## 隐私与许可
 
-账号、客户端 Key 和模型调用由宿主管理。管理页以记录 ID 的 SHA-256 前 10 位作为显示别名，不解析姓名或邮箱。为选中目标，管理接口仍传递记录 ID。历史记录可能包含模型回答及生成的页面。请限制访问权限；分享截图或提交问题前，先核对并遮盖敏感内容。
+管理页默认显示宿主账号名称、邮箱（如有）和客户端 Key 名称，不读取 Key 明文。可按名称、邮箱、记录 ID 或旧的 `#编号` 搜索，飞书告警仍只用编号标识账号。
+
+请限制管理页访问权限。眼睛按钮只隐藏页面上的身份信息，不改变管理接口返回的数据。分享截图前还需检查历史回答和生成的页面。
 
 本项目采用 [GPL-3.0-only](LICENSE)。糖果题、判定逻辑及部分界面样式参考 [Nanboom233/codex-candy-eval](https://github.com/Nanboom233/codex-candy-eval) 和 Sub2API 实现。保留原许可文本：[糖果测试](LICENSE.candy-upstream) · [上游](LICENSE.upstream) · [界面](LICENSE.ui)。[宿主 SDK](https://github.com/zyycn/codex-proxy-rs) 和 [UI 组件库](https://github.com/zyycn/codex-proxy-ui) 遵循各自许可。
 

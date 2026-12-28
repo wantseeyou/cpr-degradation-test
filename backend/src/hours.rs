@@ -59,7 +59,7 @@ pub async fn intercept(
     // Do not read headers, query parameters or body. Path scope is enforced by the manifest.
     if !external() {
         let v = current(&call.host).await?;
-        if v["gate"] == true && !parse(&v)?.is_open(chrono::Utc::now().timestamp_millis()) {
+        if v["gate"] == true && !parse(&v)?.is_open(crate::window::now_ms()) {
             return Ok(HttpResponse::new(
                 503,
                 HttpBody::from_bytes(

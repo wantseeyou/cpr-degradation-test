@@ -5,9 +5,8 @@ use crate::{
     audio, pelican,
     results::{Check, import_history, is_wrong, public_state, put_account, save_live},
     state::*,
-    window::InspectionWindow,
+    window::{InspectionWindow, now_ms},
 };
-use chrono::Utc;
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{data::AccountFactsQuery, host::*, management::*, model::CanonicalEvent},
@@ -19,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use time::UtcDateTime;
 
 const MAX_CONCURRENT_PELICANS: usize = 6;
 const RECONCILE_MAX_RESIDENT: Duration = Duration::from_secs(1200);
@@ -133,6 +133,31 @@ pub async fn handle(
     }
 }
 
+/// 保留历史记录使用的 RFC 3339 UTC 偏移和纳秒精度，便于新旧记录一起排序。
+fn record_time(at: UtcDateTime) -> String {
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:09}+00:00",
+        at.date(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        at.nanosecond()
+    )
+}
+
+/// 只投影管理页识别和筛选所需的字段；保留旧编号以便从飞书告警查回账号。
+fn account_summary(a: &AuthRuntimeAccount, group_ids: &[String]) -> Value {
+    json!({
+        "account_id": a.account_id,
+        "name": a.name.trim(),
+        "email": a.email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "alias": crate::alerts::anonymous(&a.account_id),
+        "enabled": a.enabled,
+        "plan_type": a.plan_type,
+        "group_ids": group_ids,
+    })
+}
+
 async fn accounts(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
     let mut cursor = None;
     let mut out = vec![];
@@ -174,11 +199,11 @@ async fn accounts(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
         let p: AuthListResult =
             serde_json::from_slice(&response.payload).map_err(|_| fault("账号响应格式无效"))?;
         for a in p.accounts {
-            let id = a.account_id.clone();
-            let mut v = json!({"account_id":id,"name":format!("账号 {}",crate::alerts::anonymous(&id)),
-                "enabled":a.enabled,"plan_type":a.plan_type});
-            v["group_ids"] = json!(groups.get(&id).cloned().unwrap_or_default());
-            out.push(v);
+            let group_ids = groups
+                .get(&a.account_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            out.push(account_summary(&a, group_ids));
         }
         cursor = p.next_cursor;
         if cursor.is_none() {
@@ -195,10 +220,8 @@ async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
         let p = host
             .list_keys(KeyListRequest { cursor, limit: 200 })
             .await?;
-        all.extend(p.keys.into_iter().map(|mut k| {
-            k.name = format!("Key {}", crate::alerts::anonymous(&k.id));
-            k
-        }));
+        // SDK 的 ClientKey 只含 ID、名称和启用状态，不读取 Key 明文。
+        all.extend(p.keys);
         cursor = p.next_cursor;
         if cursor.is_none() {
             break;
@@ -414,7 +437,7 @@ async fn repair_legacy(
     version: u64,
     mut config: Value,
 ) -> Result<(), PluginFault> {
-    let now = Utc::now().timestamp_millis();
+    let now = now_ms();
     let latest = now + config["max_wait_minutes"].as_i64().unwrap() * 60_000;
     config[SCHEDULE] = json!(0);
     for a in accounts(host)
@@ -454,7 +477,7 @@ async fn route(
             let mut settings = settings(s);
             settings.as_object_mut().unwrap().remove(SCHEDULE);
             let window = effective_inspection_window(host, &settings).await?;
-            let now = Utc::now().timestamp_millis();
+            let now = now_ms();
             let mut list = vec![];
             for mut a in accounts(host).await? {
                 let id = a["account_id"].as_str().unwrap().to_owned();
@@ -535,7 +558,7 @@ async fn route(
             {
                 return Err(fault("请选择可用 Key"));
             }
-            value[SCHEDULE] = json!(plan_anchor(&current, &value, Utc::now().timestamp_millis()));
+            value[SCHEDULE] = json!(plan_anchor(&current, &value, now_ms()));
             let version = put(host, "settings", expected, value.clone()).await?;
             let version = apply_plan(host, version, value)
                 .await
@@ -868,7 +891,7 @@ fn fresh_prompt_cache_key() -> String {
     if !filled {
         let mut h1 = RandomState::new().build_hasher();
         h1.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
-        h1.write_i64(Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        h1.write_i128(UtcDateTime::now().unix_timestamp_nanos());
         let mut h2 = RandomState::new().build_hasher();
         h2.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
         h2.write_u32(std::process::id());
@@ -967,7 +990,7 @@ async fn execute(
     inspection: bool,
 ) -> Value {
     let started = Instant::now();
-    let mut result = json!({"run_id":run_id,"time":Utc::now().to_rfc3339(),"model":config["model"],"effort":config["effort"],"ok":false,"status":"failed","attempts":1,"inspection":inspection});
+    let mut result = json!({"run_id":run_id,"time":record_time(UtcDateTime::now()),"model":config["model"],"effort":config["effort"],"ok":false,"status":"failed","attempts":1,"inspection":inspection});
     match call_model(
         host,
         id,
@@ -1014,15 +1037,12 @@ async fn execute_pelican(
     run_id: &str,
 ) -> (Value, Option<String>) {
     let started = Instant::now();
-    let now = Utc::now();
-    let record_id = now
-        .timestamp_nanos_opt()
-        .unwrap_or_else(|| now.timestamp_millis() * 1_000_000)
-        .to_string();
+    let now = UtcDateTime::now();
+    let record_id = now.unix_timestamp_nanos().to_string();
     let mut result = json!({
         "id": record_id,
         "run_id": run_id,
-        "time": now.to_rfc3339(),
+        "time": record_time(now),
         "model": model,
         "effort": effort,
         "variant": variant.id,
@@ -1179,7 +1199,7 @@ async fn execute_audio(
     let started = Instant::now();
     let mut result = json!({
         "run_id": run_id,
-        "time": Utc::now().to_rfc3339(),
+        "time": record_time(UtcDateTime::now()),
         "model": audio::MODEL,
         "effort": audio::EFFORT,
         "sample_id": audio::SAMPLE_ID,
@@ -1419,7 +1439,7 @@ async fn reconcile_inspection_once(
     drop(plan);
     if !effective_inspection_window(host, &config)
         .await?
-        .is_open(Utc::now().timestamp_millis())
+        .is_open(now_ms())
     {
         return Ok(());
     }
@@ -1431,14 +1451,14 @@ async fn reconcile_inspection_once(
         let id = a["account_id"].as_str().unwrap();
         let (_, saved) = get(host, &account_key(id)).await?;
         if saved["inspection_enabled"] == false
-            || saved["next_at_ms"].as_i64().unwrap_or(0) > Utc::now().timestamp_millis()
+            || saved["next_at_ms"].as_i64().unwrap_or(0) > now_ms()
         {
             continue;
         }
         if get(host, "settings").await?.0 != version
             || !effective_inspection_window(host, &config)
                 .await?
-                .is_open(Utc::now().timestamp_millis())
+                .is_open(now_ms())
         {
             return Ok(());
         }
@@ -1452,7 +1472,7 @@ async fn reconcile_inspection_once(
         };
         match mode {
             "audio" => {
-                let run_id = format!("inspection.audio.{}", Utc::now().timestamp_millis());
+                let run_id = format!("inspection.audio.{}", now_ms());
                 let (summary, verdict) = execute_audio(
                     host,
                     id,
@@ -1467,7 +1487,7 @@ async fn reconcile_inspection_once(
                 let variant_id = config["pelican_variant"].as_str().unwrap_or("original");
                 let variant =
                     pelican::find_variant(variant_id).unwrap_or(&pelican::PELICAN_VARIANTS[0]);
-                let run_id = format!("inspection.pelican.{}", Utc::now().timestamp_millis());
+                let run_id = format!("inspection.pelican.{}", now_ms());
                 let (mut summary, html) = execute_pelican(
                     host,
                     id,
@@ -1493,7 +1513,7 @@ async fn reconcile_inspection_once(
                         || interval_changed(&config, &current)
                         || !effective_inspection_window(host, &current)
                             .await?
-                            .is_open(Utc::now().timestamp_millis())
+                            .is_open(now_ms())
                     {
                         return Ok(());
                     }
@@ -1501,7 +1521,7 @@ async fn reconcile_inspection_once(
                         host,
                         id,
                         &config,
-                        &format!("inspection.{}.{}", Utc::now().timestamp_millis(), n),
+                        &format!("inspection.{}.{}", now_ms(), n),
                         true,
                     )
                     .await;
@@ -1535,7 +1555,7 @@ async fn reconcile_inspection_once(
             host,
             &config,
             &a,
-            Utc::now().timestamp_millis(),
+            now_ms(),
             ScheduleWrite::Completed(saved["next_at_ms"].as_i64()),
         )
         .await?;
@@ -1547,6 +1567,40 @@ async fn reconcile_inspection_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 新记录在秒边界和纳秒精度下都能被时间解析器无损读回。
+    #[test]
+    fn record_time_keeps_utc_and_precision() {
+        for nanos in [0, 1_798_000_000_123_456_789] {
+            let at = UtcDateTime::from_unix_timestamp_nanos(nanos).unwrap();
+            let value = record_time(at);
+            assert!(value.ends_with("+00:00"));
+            let parsed =
+                time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+                    .unwrap();
+            assert_eq!(parsed.unix_timestamp_nanos(), nanos);
+        }
+    }
+
+    /// 管理页可按名称、邮箱和原告警编号识别账号，但不暴露上游身份及凭据元数据。
+    #[test]
+    fn account_summary_limits_identity_fields() {
+        let mut account: AuthRuntimeAccount = serde_json::from_value(json!({
+            "account_id":"acc-12", "provider_id":"openai", "credential_revision":42,
+            "name":" 运营一组 ", "email":" ops@example.com ", "enabled":true,
+            "authentication_kind":"oauth", "credential_state":"ready", "has_refresh_token":true,
+            "upstream_user_id":"private-user","upstream_account_id":"private-account","plan_type":"plus"
+        })).unwrap();
+        assert_eq!(
+            account_summary(&account, &["g".into()]),
+            json!({
+                "account_id":"acc-12", "name":"运营一组", "email":"ops@example.com",
+                "alias":crate::alerts::anonymous("acc-12"), "enabled":true, "plan_type":"plus", "group_ids":["g"]
+            })
+        );
+        account.email = Some(" ".into());
+        assert!(account_summary(&account, &[])["email"].is_null());
+    }
+
     fn auto_config() -> Value {
         settings(json!({"enabled":true,"min_wait_minutes":25,"max_wait_minutes":35}))
     }

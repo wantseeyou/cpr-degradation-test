@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
 import { batchSummary, candyOutcome, newRunId, recordOutcome, type Outcome } from './runFeedback'
+import { accountRows, clientKeyOptions } from './accountIdentity'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
 import { ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
@@ -26,6 +27,7 @@ const effort = ref('low')
 const key = ref('')
 const runs = ref('1')
 const search = ref('')
+const masked = ref(false)
 const relay = ref<InstanceType<typeof RelayHours>>()
 const relayMounted = ref(false)
 const modelLists = reactive<Record<string, string[]>>({})
@@ -45,9 +47,12 @@ const inspectionModeOptions: { value: InspectionMode; label: string }[] = [
   { value: 'audio', label: '音频快检' },
 ]
 const inspectionModeLabel = (mode?: string) => inspectionModeOptions.find(o => o.value === mode)?.label || '糖果题'
-const keyOptions = computed(() => (snapshot.value?.keys || []).filter(k => k.enabled).map(k => ({ value:k.id,label:k.name })))
+const keyOptions = computed(() => clientKeyOptions(snapshot.value?.keys || [], masked.value))
 const effortOptions = ['none','minimal','low','medium','high','xhigh','max'].map(value => ({value,label:value}))
-const accounts = computed(() => (snapshot.value?.accounts || []).filter(a => (!draft.group_id || a.group_ids.includes(draft.group_id)) && a.name.toLowerCase().includes(search.value.toLowerCase())))
+const accounts = computed(() => {
+  const group = (snapshot.value?.accounts || []).filter(a => !draft.group_id || a.group_ids.includes(draft.group_id))
+  return accountRows(group, search.value, masked.value)
+})
 const groupOptions = computed(() => [{value:'',label:'全部 OpenAI 分组'}, ...[...new Set(snapshot.value?.accounts.flatMap(a=>a.group_ids) || [])].map(id=>({value:id,label:id===snapshot.value?.settings.group_id?'OpenAI':id}))])
 const busyAccount = (a:Account) => a.running || a.pelican_running || a.audio_running || busy.value.includes(a.account_id)
 const history = (a:Account) => [...(a.state.results || [])].reverse()
@@ -146,7 +151,6 @@ onUnmounted(()=>clearInterval(timer))
 
 // Account list and history display state.
 const enabledOnly = ref(true)
-const masked = ref(false)
 const answerExpanded = ref<string[]>([])
 const visibleAccounts = computed(() => accounts.value.filter(a => (!enabledOnly.value || a.enabled)))
 const selectableAccounts = computed(() => visibleAccounts.value.filter(a => a.enabled))
@@ -346,7 +350,7 @@ onUpdated(() => {
 
 <template>
   <ZConfigProvider :locale="zhHans">
-    <main :class="{ masked }">
+    <main>
       <header><h1><UiIcon name="candy" />Codex 降智测试</h1></header>
       <div class="page-navigation card">
         <div class="tabs" role="tablist" aria-label="测试类型">
@@ -387,7 +391,7 @@ onUpdated(() => {
             <h2>账户 <span class="account-count">{{ visibleAccounts.length }}</span></h2>
             <label class="switch credential-enabled-filter"><input v-model="enabledOnly" type="checkbox" role="switch" aria-label="仅启用" /><span>仅启用</span></label>
             <span class="inspection-status"><span class="inspection-indicator" :class="{active:snapshot.settings.enabled}" />{{ snapshot.settings.enabled ? `自动巡检已开启 · ${inspectionModeLabel(snapshot.settings.inspection_mode)}` : '自动巡检已关闭' }}</span>
-            <div class="credential-filters"><input v-model="search" class="account-search" placeholder="搜索账号" aria-label="搜索账号" /></div>
+            <div class="credential-filters"><input v-if="!masked" v-model="search" class="account-search" type="search" autocomplete="off" placeholder="搜索账号、邮箱或编号" aria-label="搜索账号、邮箱或编号" /><span v-else-if="search" class="meta">已筛选</span></div>
             <div class="list-actions"><button class="btn ghost icon-button" type="button" :aria-label="masked ? '取消脱敏' : '脱敏'" :title="masked ? '取消脱敏' : '脱敏'" :aria-pressed="masked" @click="masked=!masked"><UiIcon :name="masked ? 'eye-off' : 'eye'" /></button></div>
           </div>
           <div class="list-head"><input type="checkbox" aria-label="选择全部可测试账户" :checked="allSelected" :indeterminate="someSelected" :disabled="batch || !selectableAccounts.length" @change="selectAll(($event.target as HTMLInputElement).checked)" /><div>账户 <small>（北京时间）</small></div><div>最近一次</div><div>正确率</div><div>最近 20 次</div><div>启用</div><div>启用自动巡检</div><div></div></div>
@@ -395,7 +399,8 @@ onUpdated(() => {
           <article v-for="a in visibleAccounts" :key="a.account_id" class="row" :class="{open:expanded.includes(a.account_id)}">
             <div class="list-row row-main" @click="expanded=toggle(expanded,a.account_id)">
               <label class="select-cell" @click.stop><input type="checkbox" :checked="selected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="selected=toggle(selected,a.account_id)" /></label>
-              <div class="credential"><div class="account-identity"><button class="toggle" type="button" :aria-expanded="expanded.includes(a.account_id)" :aria-controls="'history-'+a.account_id" @click.stop="expanded=toggle(expanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="masked ? '账户已脱敏' : a.name">{{ a.name }}</span></button>
+              <div class="credential"><div class="account-identity"><button class="toggle" type="button" :aria-expanded="expanded.includes(a.account_id)" :aria-controls="'history-'+a.account_id" @click.stop="expanded=toggle(expanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="a.name">{{ a.name }}</span></button>
+                <span v-if="a.email" class="account-email">{{ a.email }}</span>
                 <span class="account-test-time"><UiIcon name="clock" />最近检测
                   <time v-if="last(a)?.time" :datetime="last(a)?.time">{{ time(last(a)?.time) }}</time><span v-else>尚无记录</span>
                 </span>
@@ -434,7 +439,7 @@ onUpdated(() => {
             <h2>账户 <span class="account-count">{{ visibleAccounts.length }}</span></h2>
             <label class="switch credential-enabled-filter"><input v-model="enabledOnly" type="checkbox" role="switch" aria-label="仅启用" /><span>仅启用</span></label>
             <span class="inspection-status"><span class="inspection-indicator" :class="{active:snapshot.settings.enabled}" />{{ snapshot.settings.enabled ? `自动巡检已开启 · ${inspectionModeLabel(snapshot.settings.inspection_mode)}` : '自动巡检已关闭' }}</span>
-            <div class="credential-filters"><input v-model="search" class="account-search" placeholder="搜索账号" aria-label="搜索账号" /></div>
+            <div class="credential-filters"><input v-if="!masked" v-model="search" class="account-search" type="search" autocomplete="off" placeholder="搜索账号、邮箱或编号" aria-label="搜索账号、邮箱或编号" /><span v-else-if="search" class="meta">已筛选</span></div>
             <div class="list-actions">
               <button class="btn ghost danger" type="button" :disabled="plBatch || clearing || !!busy.length || snapshot.accounts.some(a => a.pelican_running) || !snapshot.accounts.some(lastPelican)" @click="clearDialog?.showModal()"><UiIcon name="trash" />清空绘图历史</button>
               <button class="btn ghost icon-button" type="button" :aria-label="masked ? '取消脱敏' : '脱敏'" :title="masked ? '取消脱敏' : '脱敏'" :aria-pressed="masked" @click="masked=!masked"><UiIcon :name="masked ? 'eye-off' : 'eye'" /></button>
@@ -447,7 +452,8 @@ onUpdated(() => {
               <label class="select-cell" @click.stop><input type="checkbox" :checked="plSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || plBatch" @change="plSelected=toggle(plSelected,a.account_id)" /></label>
               <div class="credential">
                 <div class="account-identity">
-                  <button class="toggle" type="button" :aria-expanded="plExpanded.includes(a.account_id)" :aria-controls="'pl-history-'+a.account_id" @click.stop="plExpanded=toggle(plExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="masked ? '账户已脱敏' : a.name">{{ a.name }}</span></button>
+                  <button class="toggle" type="button" :aria-expanded="plExpanded.includes(a.account_id)" :aria-controls="'pl-history-'+a.account_id" @click.stop="plExpanded=toggle(plExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="a.name">{{ a.name }}</span></button>
+                  <span v-if="a.email" class="account-email">{{ a.email }}</span>
                   <span class="account-test-time"><UiIcon name="clock" />最近检测
                     <time v-if="lastPelican(a)?.time" :datetime="lastPelican(a)?.time">{{ time(lastPelican(a)?.time) }}</time><span v-else>尚无记录</span>
                   </span>
@@ -506,7 +512,7 @@ onUpdated(() => {
         <dialog ref="clearDialog" class="confirm" aria-labelledby="pelican-clear-title" @click.self="clearDialog?.close()">
           <h2 id="pelican-clear-title">清空绘图历史？</h2>
           <p>将删除所有账户、所有绘图题目的记录和已保存的 HTML 文件。</p>
-          <div class="dialog-actions"><button class="btn ghost" type="button" autofocus @click="clearDialog?.close()">取消</button><button class="btn danger" type="button" @click="clearPelicans">确认清空</button></div>
+          <div class="dialog-actions"><button class="btn ghost" type="button" @click="clearDialog?.close()">取消</button><button class="btn danger" type="button" @click="clearPelicans">确认清空</button></div>
         </dialog>
       </section>
       <section v-if="snapshot" v-show="tab==='audio'" id="audio-panel" role="tabpanel" aria-labelledby="tab-audio">
@@ -531,7 +537,7 @@ onUpdated(() => {
             <h2>账户 <span class="account-count">{{ visibleAccounts.length }}</span></h2>
             <label class="switch credential-enabled-filter"><input v-model="enabledOnly" type="checkbox" role="switch" aria-label="仅启用" /><span>仅启用</span></label>
             <span class="inspection-status"><span class="inspection-indicator" :class="{active:snapshot.settings.enabled}" />{{ snapshot.settings.enabled ? `自动巡检已开启 · ${inspectionModeLabel(snapshot.settings.inspection_mode)}` : '自动巡检已关闭' }}</span>
-            <div class="credential-filters"><input v-model="search" class="account-search" placeholder="搜索账号" aria-label="搜索账号" /></div>
+            <div class="credential-filters"><input v-if="!masked" v-model="search" class="account-search" type="search" autocomplete="off" placeholder="搜索账号、邮箱或编号" aria-label="搜索账号、邮箱或编号" /><span v-else-if="search" class="meta">已筛选</span></div>
             <div class="list-actions"><button class="btn ghost icon-button" type="button" :aria-label="masked ? '取消脱敏' : '脱敏'" :title="masked ? '取消脱敏' : '脱敏'" :aria-pressed="masked" @click="masked=!masked"><UiIcon :name="masked ? 'eye-off' : 'eye'" /></button></div>
           </div>
           <div class="list-head"><input type="checkbox" aria-label="选择全部可测试账户" :checked="auAllSelected" :indeterminate="auSomeSelected" :disabled="auBatch || !selectableAccounts.length" @change="selectAllAudio(($event.target as HTMLInputElement).checked)" /><div>账户 <small>（北京时间）</small></div><div>最近一次</div><div>最近 20 次</div><div>启用</div><div>启用自动巡检</div><div></div></div>
@@ -541,7 +547,8 @@ onUpdated(() => {
               <label class="select-cell" @click.stop><input type="checkbox" :checked="auSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || auBatch" @change="auSelected=toggle(auSelected,a.account_id)" /></label>
               <div class="credential">
                 <div class="account-identity">
-                  <button class="toggle" type="button" :aria-expanded="auExpanded.includes(a.account_id)" :aria-controls="'audio-history-'+a.account_id" @click.stop="auExpanded=toggle(auExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="masked ? '账户已脱敏' : a.name">{{ a.name }}</span></button>
+                  <button class="toggle" type="button" :aria-expanded="auExpanded.includes(a.account_id)" :aria-controls="'audio-history-'+a.account_id" @click.stop="auExpanded=toggle(auExpanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="a.name">{{ a.name }}</span></button>
+                  <span v-if="a.email" class="account-email">{{ a.email }}</span>
                   <span class="account-test-time"><UiIcon name="clock" />最近检测
                     <time v-if="lastAudio(a)?.time" :datetime="lastAudio(a)?.time">{{ time(lastAudio(a)?.time) }}</time><span v-else>尚无记录</span>
                   </span>

@@ -1,6 +1,5 @@
 //! Outbound only: fixed Feishu app DM, no webhook, redirects or proxy.
 //! No raw host/model/HTTP errors cross this boundary.
-use chrono::{DateTime, FixedOffset};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use std::{
@@ -10,6 +9,11 @@ use std::{
         mpsc,
     },
     time::Duration,
+};
+use time::{
+    OffsetDateTime,
+    format_description::well_known::Rfc3339,
+    macros::{format_description, offset},
 };
 
 const TOKEN_URL: &str = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal";
@@ -80,14 +84,15 @@ impl Card {
             .as_str()
             .filter(|s| safe_label(s))
             .unwrap_or("已隐藏");
-        let time = DateTime::parse_from_rfc3339(result["time"].as_str()?)
+        let time = OffsetDateTime::parse(result["time"].as_str()?, &Rfc3339)
             .ok()?
-            .with_timezone(&FixedOffset::east_opt(8 * 3600)?);
+            .checked_to_offset(offset!(+8))?
+            .format(format_description!(
+                "[year]-[month]-[day] [hour]:[minute]:[second]"
+            ))
+            .ok()?;
         let title = format!("降智告警 · {label}");
-        let body = format!(
-            "账号：{id}\n判定：{why}\n模型：{model}\n北京时间：{}",
-            time.format("%Y-%m-%d %H:%M:%S")
-        );
+        let body = format!("账号：{id}\n判定：{why}\n模型：{model}\n北京时间：{time}");
         Some(Self {
             uuid,
             content: json!({

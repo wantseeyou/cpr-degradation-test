@@ -47,6 +47,17 @@ fn card_is_plain_minimal_and_beijing_time() {
     }
 }
 
+/// 带小数和时区的历史时间按北京时间跨年，时间非法时不发送误导性告警。
+#[test]
+fn card_converts_offset_time_and_rejects_invalid_values() {
+    let result = json!({"time":"2026-12-31T11:00:01.123456-05:00","name":"private","email":"private@example.com"});
+    let card = Card::build("acc-12", "r1", Reason::Audio, &result).unwrap();
+    let body = card.content.to_string();
+    assert!(body.contains("2027-01-01 00:00:01"));
+    assert!(!body.contains("private") && !body.contains("acc-12"));
+    assert!(Card::build("acc-12", "r2", Reason::Audio, &json!({"time":"bad"})).is_none());
+}
+
 #[test]
 fn disabled_without_all_three_protected_fields() {
     for v in [

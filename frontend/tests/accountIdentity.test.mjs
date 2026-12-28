@@ -1,0 +1,29 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { accountRows, clientKeyOptions } from '../src/accountIdentity.ts'
+
+const a = { account_id: 'acc-a', name: '运营一组', email: 'Alpha@example.com', alias: '#0123abcdef' }
+const b = { account_id: 'acc-b', name: '备用', email: null, alias: '#fedcba9876' }
+
+test('管理页显示名称与邮箱，兼容原账号编号和飞书别名搜索', () => {
+  for (const query of ['运营', ' alpha@EXAMPLE ', 'ACC-A', '账号 #0123abcdef', '#0123ABCDEF', '0123abcdef']) {
+    assert.deepEqual(accountRows([a, b], query, false), [a])
+  }
+  assert.deepEqual(accountRows([a, b], '不存在', false), [])
+})
+
+test('名称为空时回退到邮箱或记录 ID，不重复显示邮箱', () => {
+  const [first, second, third] = accountRows([{ ...a, name: ' ' }, { ...b, name: '' }, { ...a, name: 'alpha@example.com' }], '', false)
+  assert.equal(first.name, a.email)
+  assert.equal(second.name, b.account_id)
+  assert.deepEqual([first.email, second.email, third.email], [null, null, null])
+})
+
+test('脱敏保留筛选目标及原始快照，不显示姓名、邮箱或 Key 名称', () => {
+  assert.deepEqual(accountRows([a, b], 'Alpha', true), [{ ...a, name: '账号 #0123abcdef', email: null }])
+  assert.equal(a.name, '运营一组')
+  assert.equal(a.email, 'Alpha@example.com')
+  const keys = [{ id: 'off', name: '已停用', enabled: false }, { id: 'key-a', name: '日常检测', enabled: true }]
+  assert.deepEqual(clientKeyOptions(keys, false), [{ value: 'key-a', label: '日常检测' }])
+  assert.deepEqual(clientKeyOptions(keys, true), [{ value: 'key-a', label: 'Key 1' }])
+})
