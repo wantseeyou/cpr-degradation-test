@@ -22,6 +22,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum Reason {
     Candy(u64),
+    /// 本轮每次请求都完整返回 False，数值为已完成的检测次数。
+    Tibo(u64),
     Audio,
 }
 
@@ -71,6 +73,11 @@ impl Card {
                 "candy",
                 "糖果测试",
                 format!("本轮 {n} 次全部完成，均未答对（答案应含独立数字 21）"),
+            ),
+            Reason::Tibo(n) => (
+                "tibo",
+                "Tibo 检测",
+                format!("本轮 {n} 次均返回 False，疑似降智"),
             ),
             Reason::Audio => (
                 "audio",

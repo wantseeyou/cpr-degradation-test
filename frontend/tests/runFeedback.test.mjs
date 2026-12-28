@@ -1,7 +1,29 @@
 // Run with Node 24: node --test frontend/tests/runFeedback.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { batchSummary, candyOutcome, newRunId, recordOutcome } from '../src/runFeedback.ts'
+import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict } from '../src/runFeedback.ts'
+
+test('Tibo 与糖果分开统计，超时、非布尔回答和其他模型不计入正常率', () => {
+  const pass = { run_id: 'r.0', model: 'model-a', effort: 'low', status: 'completed', ok: true }
+  const fail = { ...pass, run_id: 'r.1', ok: false }
+  const unknown = { ...fail, run_id: 'r.2', status: 'inconclusive', answer: 'False or True' }
+  const error = { ...fail, status: 'failed', error: 'timeout' }
+  const state = { results: [pass] }
+  assert.deepEqual(textRecords(state, 'tibo'), [])
+  state.tibo_results = [pass, fail, unknown, error, { ...pass, model: 'model-b' }, { ...pass, effort: 'high' }]
+  const records = textRecords(state, 'tibo')
+  assert.deepEqual(textScore(records, 'model-a', 'low'), { passed: 1, total: 2, rate: '50%' })
+  assert.equal(textScore(records, 'model-c', 'low').rate, '—')
+  assert.equal(textScore(textRecords(state, 'candy'), 'model-a', 'low').rate, '100%')
+  assert.equal(textVerdict('tibo', pass).label, 'True · 正常')
+  assert.equal(textVerdict('tibo', fail).label, 'False · 疑似降智')
+  assert.equal(textVerdict('tibo', unknown).label, '无法判断')
+  assert.equal(textVerdict('tibo', error).label, '无法判断')
+  assert.equal(textVerdict('candy', fail).label, '答错')
+  assert.equal(candyOutcome(records, 'r', 2).kind, 'done')
+  assert.equal(candyOutcome(records, 'r', 3).kind, 'unknown')
+  assert.equal(recordOutcome(error).kind, 'failed')
+})
 
 test('use the native implementation when possible', () => {
   assert.equal(newRunId({ randomUUID: () => 'native' }), 'native')

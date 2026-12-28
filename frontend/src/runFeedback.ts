@@ -1,3 +1,28 @@
+import type { Account, Result, TextMode } from './api'
+
+// 糖果与 Tibo 分开取历史，旧账号首次进入 Tibo 时没有对应记录。
+export function textRecords(state: Account['state'], mode: TextMode): Result[] {
+  return (mode === 'tibo' ? state.tibo_results : state.results) ?? []
+}
+
+// 只统计当前模型和推理强度下有明确结论的回答。
+export function textScore(records: Result[], model: string, effort: string) {
+  const graded = records.filter(r => r.model === model && r.effort === effort && r.status === 'completed' && !r.error && !r.skipped)
+  const passed = graded.filter(r => r.ok).length
+  return { passed, total: graded.length, rate: graded.length ? Math.round(passed / graded.length * 100) + '%' : '—' }
+}
+
+// 列表、提示和历史共用后端判定，不从模型的原始文本二次猜测结论。
+export function textVerdict(mode: TextMode, r?: Result) {
+  if (!r) return { kind: 'idle', icon: 'clock', label: '尚未测试' }
+  if (r.skipped) return { kind: 'skip', icon: 'ban', label: '已跳过' }
+  if (mode === 'tibo' && (r.error || r.status !== 'completed')) return { kind: 'err', icon: 'alert', label: '无法判断' }
+  if (r.error) return { kind: 'err', icon: 'alert', label: '请求出错' }
+  return r.ok
+    ? { kind: 'ok', icon: 'check-circle', label: mode === 'tibo' ? 'True · 正常' : '答对' }
+    : { kind: 'bad', icon: 'x-circle', label: mode === 'tibo' ? 'False · 疑似降智' : '答错' }
+}
+
 // A remote HTTP dashboard or an older WebView may lack randomUUID even when
 // getRandomValues is available. Never reuse an ID: the host deduplicates runs.
 export function newRunId(source = globalThis.crypto): string {
@@ -21,6 +46,7 @@ type RecordStatus = { status: string; error?: string; skipped?: boolean }
 export function recordOutcome(record?: RecordStatus): Outcome {
   if (!record) return { kind: 'unknown', reason: '尚未读到本次结果，请刷新历史确认。' }
   if (record.skipped) return { kind: 'skipped', reason: '本次测试已跳过。' }
+  if (record.status === 'inconclusive') return { kind: 'unknown', reason: '回答不是单独的 True 或 False，无法判断。' }
   if (record.error || record.status !== 'completed') {
     return { kind: 'failed', reason: record.error || '模型未返回完整结果。' }
   }
@@ -28,8 +54,7 @@ export function recordOutcome(record?: RecordStatus): Outcome {
   return { kind: 'done' }
 }
 
-// The candy endpoint returns completed:true even if the model request failed.
-// Its per-attempt records are persisted under <run_id>.<zero-based index>.
+// 糖果和 Tibo 的接口完成不代表模型成功，需要逐次核对本轮编号下的历史。
 export function candyOutcome(history: (RecordStatus & { run_id: string })[] | undefined, id: string, runs: number): Outcome {
   const results = Array.from({ length: runs }, (_, i) =>
     recordOutcome(history?.find(r => r.run_id === id + '.' + i)))

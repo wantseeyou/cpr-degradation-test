@@ -118,8 +118,9 @@ pub fn settings(value: Value) -> Value {
     defaults
 }
 
-pub fn merge_history(saved: &mut Value, incoming: &[Value]) {
-    let mut history = saved["results"].as_array().cloned().unwrap_or_default();
+/// 只合并指定题目的历史；旧版糖果记录继续使用 results，不与 Tibo 争用 20 条名额。
+pub fn merge_history(saved: &mut Value, field: &str, incoming: &[Value]) {
+    let mut history = saved[field].as_array().cloned().unwrap_or_default();
     for entry in incoming {
         if !history
             .iter()
@@ -132,7 +133,7 @@ pub fn merge_history(saved: &mut Value, incoming: &[Value]) {
     if history.len() > 20 {
         history.drain(..history.len() - 20);
     }
-    saved["results"] = json!(history);
+    saved[field] = json!(history);
 }
 
 pub fn merge_pelican_history(saved: &mut Value, incoming: &[Value]) -> Vec<String> {
@@ -166,7 +167,7 @@ mod tests {
         let old = json!({"run_id":"old","time":"2026-01-01T00:00:00Z","ok":true});
         let new = json!({"run_id":"new","time":"2026-01-02T00:00:00Z","ok":false});
         let mut state = json!({"results":[new.clone()]});
-        merge_history(&mut state, &[old.clone(), old]);
+        merge_history(&mut state, "results", &[old.clone(), old]);
         assert_eq!(state["results"].as_array().unwrap().len(), 2);
         assert_eq!(state["results"][1], new);
     }

@@ -1,4 +1,4 @@
-//! 糖果/鹈鹕/音频快检降智测试管理、历史与自动巡检，模型执行和状态归宿主所有
+//! 糖果/Tibo/鹈鹕/音频快检降智测试管理、历史与自动巡检，模型执行和状态归宿主所有
 mod alerts;
 mod audio;
 mod evaluation;
@@ -21,6 +21,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunKind {
     Candy,
+    Tibo,
     Pelican,
     Audio,
 }

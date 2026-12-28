@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
-import { batchSummary, candyOutcome, newRunId, recordOutcome, type Outcome } from './runFeedback'
+import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict, type Outcome } from './runFeedback'
 import { accountRows, clientKeyOptions } from './accountIdentity'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
@@ -8,7 +8,7 @@ import { ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
 import UiIcon from './UiIcon.vue'
 import PelicanPreview from './PelicanPreview.vue'
 import { zhHans } from '@codex-proxy/ui/locale'
-import { request, type Account, type AudioResult, type InspectionMode, type PelicanResult, type Result, type Settings, type Snapshot } from './api'
+import { request, type Account, type AudioResult, type InspectionMode, type PelicanResult, type Result, type Settings, type Snapshot, type TextMode } from './api'
 
 const snapshot = ref<Snapshot>()
 const tab = ref('')
@@ -33,16 +33,21 @@ const relayMounted = ref(false)
 const modelLists = reactive<Record<string, string[]>>({})
 const pending = reactive(new Set<string>())
 const modelErrors = reactive<Record<string, string>>({})
-const selected = ref<string[]>([])
+const textMode = computed<TextMode>(() => tab.value === 'tibo' ? 'tibo' : 'candy')
+// 两页共享模型和筛选条件，但不能把另一道题的勾选范围带入批量测试。
+const textPages = reactive({
+  candy: { selected: [] as string[], expanded: [] as string[] },
+  tibo: { selected: [] as string[], expanded: [] as string[] },
+})
+const textPage = computed(() => textPages[textMode.value])
 const busy = ref<string[]>([])
 const batch = ref(false)
 const stopBatch = ref(false)
-const expanded = ref<string[]>([])
-const showPrompt = ref(false)
 const draft = reactive<Settings>({ enabled:false, inspection_mode:'candy', pelican_variant:'original', client_key_id:'', group_id:'', model:'gpt-6.1-sol',effort:'low',min_wait_minutes:30,max_wait_minutes:30,max_tests_per_account:3,inspection_start:'07:00',inspection_end:'01:00' })
 const draftRevision = ref<number|null>(null)
 const inspectionModeOptions: { value: InspectionMode; label: string }[] = [
   { value: 'candy', label: '糖果题' },
+  { value: 'tibo', label: 'Tibo' },
   { value: 'pelican', label: '绘图' },
   { value: 'audio', label: '音频快检' },
 ]
@@ -55,10 +60,6 @@ const accounts = computed(() => {
 })
 const groupOptions = computed(() => [{value:'',label:'全部 OpenAI 分组'}, ...[...new Set(snapshot.value?.accounts.flatMap(a=>a.group_ids) || [])].map(id=>({value:id,label:id===snapshot.value?.settings.group_id?'OpenAI':id}))])
 const busyAccount = (a:Account) => a.running || a.pelican_running || a.audio_running || busy.value.includes(a.account_id)
-const history = (a:Account) => [...(a.state.results || [])].reverse()
-const last = (a:Account) => a.state.results?.at(-1)
-const graded = (a:Account) => history(a).filter(r=>r.model===model.value && r.effort===effort.value && r.status==='completed' && !r.error && !r.skipped)
-const rate = (a:Account) => {const list=graded(a);return list.length?`${Math.round(list.filter(r=>r.ok).length/list.length*100)}%`:'—'}
 const outcome = (r?:Result) => !r ? '尚未测试' : r.error ? '请求失败' : r.skipped ? '已跳过' : r.ok ? '通过' : '未通过'
 const beijingTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -92,7 +93,7 @@ async function fetchSnapshot(initial: boolean) {
     if(initial || !previous){
       if (!tabTouched) {
         const mode = next.settings.inspection_mode
-        tab.value = mode === 'pelican' || mode === 'audio' ? mode : 'candy'
+        tab.value = inspectionModeOptions.some(opt => opt.value === mode) ? mode : 'candy'
       }
       key.value=keyOptions.value.find(k => k.value === next.settings.client_key_id)?.value || keyOptions.value[0]?.value || ''
       model.value=next.settings.model
@@ -153,18 +154,21 @@ onUnmounted(()=>clearInterval(timer))
 const enabledOnly = ref(true)
 const answerExpanded = ref<string[]>([])
 const visibleAccounts = computed(() => accounts.value.filter(a => (!enabledOnly.value || a.enabled)))
+const textRows = computed(() => visibleAccounts.value.map(account => {
+  const records = textRecords(account.state, textMode.value)
+  return { account, records, latest: records.at(-1), score: textScore(records, model.value, effort.value) }
+}))
 const selectableAccounts = computed(() => visibleAccounts.value.filter(a => a.enabled))
-const allSelected = computed(() => selectableAccounts.value.length > 0 && selectableAccounts.value.every(a => selected.value.includes(a.account_id)))
-const someSelected = computed(() => !allSelected.value && selectableAccounts.value.some(a => selected.value.includes(a.account_id)))
+const textTargets = computed(() => selectableAccounts.value.filter(a => !textPage.value.selected.length || textPage.value.selected.includes(a.account_id)))
+const allSelected = computed(() => selectableAccounts.value.length > 0 && selectableAccounts.value.every(a => textPage.value.selected.includes(a.account_id)))
+const someSelected = computed(() => !allSelected.value && selectableAccounts.value.some(a => textPage.value.selected.includes(a.account_id)))
 function selectAll(checked:boolean) {
   const ids = selectableAccounts.value.map(a => a.account_id)
-  selected.value = checked ? [...new Set([...selected.value,...ids])] : selected.value.filter(id => !ids.includes(id))
+  const page = textPage.value
+  page.selected = checked ? [...new Set([...page.selected,...ids])] : page.selected.filter(id => !ids.includes(id))
 }
-const resultKind = (r?:Result) => !r ? 'idle' : r.error ? 'err' : r.skipped ? 'skip' : r.ok ? 'ok' : 'bad'
-const resultLabel = (r?:Result) => !r ? '尚未测试' : r.error ? '请求出错' : r.skipped ? '已跳过' : r.ok ? '答对' : '答错'
-const resultIcon = (r?:Result) => !r ? 'clock' : r.error ? 'alert' : r.skipped ? 'ban' : r.ok ? 'check-circle' : 'x-circle'
 const scopedResult = (r:Result) => r.model === model.value && r.effort === effort.value
-const answerId = (a:Account,r:Result) => a.account_id + '.' + r.run_id + '.' + r.time
+const answerId = (a:Account,r:Result) => textMode.value + '.' + a.account_id + '.' + r.run_id + '.' + r.time
 const planClass = (plan?:string) => { const p=(plan || '').toLowerCase(); return p.includes('pro') ? 'plan-premium' : p.includes('plus') ? 'plan-plus' : p.includes('business') || p.includes('team') ? 'plan-business' : p.includes('go') ? 'plan-go' : '' }
 const tip = shallowRef<{ anchor: HTMLElement; kind: string; icon: string; label: string; time: string; meta: string; duration_ms?: number; text?: string; id: string } | null>(null)
 function showTip(event: Event, account: Account, result: Result) {
@@ -172,9 +176,7 @@ function showTip(event: Event, account: Account, result: Result) {
   if (anchor instanceof HTMLElement) {
     tip.value = {
       anchor,
-      kind: resultKind(result),
-      icon: resultIcon(result),
-      label: resultLabel(result),
+      ...textVerdict(textMode.value, result),
       time: result.time,
       meta: `${result.model} / ${result.effort}`,
       duration_ms: result.duration_ms,
@@ -274,12 +276,13 @@ async function testAccount(mode: InspectionMode, a: Account): Promise<Outcome> {
   try {
     const run_id = newRunId()
     const common = { account_id: a.account_id, client_key_id: key.value, run_id }
-    if (mode === 'candy') {
+    if (mode === 'candy' || mode === 'tibo') {
       const count = Number(runs.value)
-      await request('run', { ...common, model: model.value, effort: effort.value, runs: count })
+      await request(mode === 'tibo' ? 'tibo-run' : 'run', { ...common, model: model.value, effort: effort.value, runs: count })
       const latest = await refresh(false, true)
       const account = latest?.accounts.find(item => item.account_id === a.account_id)
-      return candyOutcome(account?.state.results, run_id, count)
+      // 请求期间可能切换标签，始终核对发起测试的题目。
+      return candyOutcome(account && textRecords(account.state, mode), run_id, count)
     }
     if (mode === 'audio') {
       const reply = await request<{ record?: AudioResult }>('audio-run', common)
@@ -307,8 +310,8 @@ async function runSingle(mode: InspectionMode, a: Account) {
 
 async function runBatch(mode: InspectionMode) {
   const { active, stop, targets, label } = {
-    candy: { active: batch, stop: stopBatch, targets: selectableAccounts.value.filter(a =>
-      !selected.value.length || selected.value.includes(a.account_id)), label: '批量糖果测试' },
+    candy: { active: batch, stop: stopBatch, targets: textTargets.value, label: '批量糖果测试' },
+    tibo: { active: batch, stop: stopBatch, targets: textTargets.value, label: '批量 Tibo 检测' },
     audio: { active: auBatch, stop: auStop, targets: auTargets.value, label: '批量音频快检' },
     pelican: { active: plBatch, stop: plStop, targets: plTargets.value, label: '批量绘图测试' },
   }[mode]
@@ -344,7 +347,7 @@ async function clearPelicans() {
   finally { clearing.value = false }
 }
 onUpdated(() => {
-  if (tip.value && ((tab.value !== 'candy' && tab.value !== 'audio') || !tip.value.anchor.isConnected)) tip.value = null
+  if (tip.value && (!['candy','tibo','audio'].includes(tab.value) || !tip.value.anchor.isConnected)) tip.value = null
 })
 </script>
 
@@ -355,6 +358,7 @@ onUpdated(() => {
       <div class="page-navigation card">
         <div class="tabs" role="tablist" aria-label="测试类型">
           <button id="tab-candy" class="tab" role="tab" :aria-selected="tab==='candy'" aria-controls="candy-panel" @click="selectTab('candy')">糖果</button>
+          <button id="tab-tibo" class="tab" role="tab" :aria-selected="tab==='tibo'" aria-controls="tibo-panel" @click="selectTab('tibo')">Tibo</button>
           <button id="tab-pelican" class="tab" role="tab" :aria-selected="tab==='pelican'" aria-controls="pelican-panel" @click="selectTab('pelican')">绘图</button>
           <button id="tab-audio" class="tab" role="tab" :aria-selected="tab==='audio'" aria-controls="audio-panel" @click="selectTab('audio')">音频快检</button>
           <button id="tab-settings" class="tab" role="tab" :aria-selected="tab==='settings'" aria-controls="settings-panel" @click="selectTab('settings')">设置</button>
@@ -366,27 +370,36 @@ onUpdated(() => {
       <div v-if="notice" class="global-flash success" role="status"><UiIcon name="check-circle" /><span class="notice-message">{{ notice }}</span><button class="notice-close" aria-label="隐藏提示" @click="notice=''">×</button></div>
       <div v-if="modelErrors[activeKey]" class="global-flash" role="alert">{{ modelErrors[activeKey] }}</div>
       <div v-if="!snapshot" class="card empty" role="status">{{ loading ? '正在读取账号与历史…' : '账户数据尚未加载，请点击刷新' }}</div>
-      <section v-if="snapshot" v-show="tab==='candy'" id="candy-panel" role="tabpanel" aria-labelledby="tab-candy">
+      <section v-if="snapshot" v-show="tab==='candy' || tab==='tibo'" :key="textMode" :id="textMode+'-panel'" role="tabpanel" :aria-labelledby="'tab-'+textMode">
         <div class="panel-intro">
-          <p>让模型解一道糖果题，答出 <b class="mono">21</b> 即为正确。</p>
-          <details class="problem" :open="showPrompt" @toggle="showPrompt=($event.target as HTMLDetailsElement).open">
+          <p v-if="textMode==='tibo'">让模型不联网回答是否知道 OpenAI 的 Tibo。单次回答不能确认模型是否为 Luna。</p>
+          <p v-else>让模型解一道糖果题，答出 <b class="mono">21</b> 即为正确。</p>
+          <details class="problem">
             <summary><UiIcon name="chevron-right" class="chev" />查看题目</summary>
-            <div class="problem-body"><pre class="mono"><code>{{ snapshot.prompt }}</code></pre></div>
+            <div class="problem-body"><pre class="mono"><code>{{ textMode==='tibo' ? snapshot.tibo_prompt : snapshot.prompt }}</code></pre></div>
           </details>
         </div>
-        <form id="toolbar" class="card toolbar" @submit.prevent="runBatch('candy')">
+        <form id="toolbar" class="card toolbar" @submit.prevent="runBatch(textMode)">
           <label class="field"><span class="field-label">分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="账户分组" :disabled="batch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
           <ModelPicker v-model="model" label="测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
           <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" :disabled="batch" aria-label="推理强度"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
           <label class="field"><span class="field-label">每账户次数</span><input v-model="runs" class="mono" type="number" min="1" max="10" step="1" :disabled="batch" aria-label="每账户次数" required /></label>
           <button v-if="batch" class="btn ghost danger" type="button" @click="stopBatch=true"><UiIcon name="square" />停止后续测试</button>
-          <button v-else class="btn" type="submit" :disabled="!key || !model.trim() || busy.length>0"><UiIcon name="play" />{{ selected.length ? '测试所选' : '测试全部' }}<span v-if="selected.length" class="mono">{{ selected.length }}</span></button>
+          <button v-else class="btn" type="submit" :disabled="!key || !model.trim() || !textTargets.length || busy.length>0"><UiIcon name="play" />{{ textPage.selected.length ? '测试所选' : '测试全部' }}<span v-if="textPage.selected.length" class="mono">{{ textPage.selected.length }}</span></button>
           <div class="key-context"><label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" :disabled="batch || plBatch" aria-label="客户端 Key"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label><p>每个账号使用账号管理中绑定的代理，测试消耗所选 Key 的用量。</p></div>
         </form>
         <div class="legend">
-          <span><UiIcon name="check-circle" class="mark ok" />答对</span><span><UiIcon name="x-circle" class="mark bad" />答错</span><span><UiIcon name="alert" class="mark err" />请求出错</span><span><UiIcon name="ban" class="mark err" />已跳过</span><span><UiIcon name="check-circle" class="mark ok dim" />其他模型或推理强度</span><span class="rate-scope">正确率按 {{ model }} / {{ effort }} 统计</span>
+          <template v-if="textMode==='tibo'">
+            <span><UiIcon name="check-circle" class="mark ok" />True · 正常</span>
+            <span><UiIcon name="x-circle" class="mark bad" />False · 疑似降智</span>
+            <span><UiIcon name="alert" class="mark err" />无法判断</span>
+          </template>
+          <template v-else>
+            <span><UiIcon name="check-circle" class="mark ok" />答对</span><span><UiIcon name="x-circle" class="mark bad" />答错</span><span><UiIcon name="alert" class="mark err" />请求出错</span>
+          </template>
+          <span><UiIcon name="ban" class="mark err" />已跳过</span><span><UiIcon name="check-circle" class="mark ok dim" />其他模型或推理强度</span><span class="rate-scope">{{ textMode==='tibo' ? '正常率' : '正确率' }}按 {{ model }} / {{ effort }} 统计</span>
         </div>
-        <section id="candy-credentials" class="card" aria-label="账户测试结果">
+        <section :id="textMode+'-credentials'" class="card" aria-label="账户测试结果">
           <div class="section-head credential-head candy-head">
             <h2>账户 <span class="account-count">{{ visibleAccounts.length }}</span></h2>
             <label class="switch credential-enabled-filter"><input v-model="enabledOnly" type="checkbox" role="switch" aria-label="仅启用" /><span>仅启用</span></label>
@@ -394,27 +407,27 @@ onUpdated(() => {
             <div class="credential-filters"><input v-if="!masked" v-model="search" class="account-search" type="search" autocomplete="off" placeholder="搜索账号、邮箱或编号" aria-label="搜索账号、邮箱或编号" /><span v-else-if="search" class="meta">已筛选</span></div>
             <div class="list-actions"><button class="btn ghost icon-button" type="button" :aria-label="masked ? '取消脱敏' : '脱敏'" :title="masked ? '取消脱敏' : '脱敏'" :aria-pressed="masked" @click="masked=!masked"><UiIcon :name="masked ? 'eye-off' : 'eye'" /></button></div>
           </div>
-          <div class="list-head"><input type="checkbox" aria-label="选择全部可测试账户" :checked="allSelected" :indeterminate="someSelected" :disabled="batch || !selectableAccounts.length" @change="selectAll(($event.target as HTMLInputElement).checked)" /><div>账户 <small>（北京时间）</small></div><div>最近一次</div><div>正确率</div><div>最近 20 次</div><div>启用</div><div>启用自动巡检</div><div></div></div>
+          <div class="list-head"><input type="checkbox" aria-label="选择全部可测试账户" :checked="allSelected" :indeterminate="someSelected" :disabled="batch || !selectableAccounts.length" @change="selectAll(($event.target as HTMLInputElement).checked)" /><div>账户 <small>（北京时间）</small></div><div>最近一次</div><div>{{ textMode==='tibo' ? '正常率' : '正确率' }}</div><div>最近 20 次</div><div>启用</div><div>启用自动巡检</div><div></div></div>
           <div v-if="!visibleAccounts.length" class="empty">没有符合条件的 OpenAI 账号</div>
-          <article v-for="a in visibleAccounts" :key="a.account_id" class="row" :class="{open:expanded.includes(a.account_id)}">
-            <div class="list-row row-main" @click="expanded=toggle(expanded,a.account_id)">
-              <label class="select-cell" @click.stop><input type="checkbox" :checked="selected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="selected=toggle(selected,a.account_id)" /></label>
-              <div class="credential"><div class="account-identity"><button class="toggle" type="button" :aria-expanded="expanded.includes(a.account_id)" :aria-controls="'history-'+a.account_id" @click.stop="expanded=toggle(expanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="a.name">{{ a.name }}</span></button>
+          <article v-for="{ account: a, records, latest, score } in textRows" :key="a.account_id" class="row" :class="{open:textPage.expanded.includes(a.account_id)}">
+            <div class="list-row row-main" @click="textPage.expanded=toggle(textPage.expanded,a.account_id)">
+              <label class="select-cell" @click.stop><input type="checkbox" :checked="textPage.selected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="textPage.selected=toggle(textPage.selected,a.account_id)" /></label>
+              <div class="credential"><div class="account-identity"><button class="toggle" type="button" :aria-expanded="textPage.expanded.includes(a.account_id)" :aria-controls="'history-'+a.account_id" @click.stop="textPage.expanded=toggle(textPage.expanded,a.account_id)"><UiIcon name="chevron-right" class="chev" /><span class="name" :title="a.name">{{ a.name }}</span></button>
                 <span v-if="a.email" class="account-email">{{ a.email }}</span>
                 <span class="account-test-time"><UiIcon name="clock" />最近检测
-                  <time v-if="last(a)?.time" :datetime="last(a)?.time">{{ time(last(a)?.time) }}</time><span v-else>尚无记录</span>
+                  <time v-if="latest?.time" :datetime="latest?.time">{{ time(latest?.time) }}</time><span v-else>尚无记录</span>
                 </span>
                 <span class="account-test-time"><UiIcon name="clock" />下次巡检
                   <span>{{ nextInspectionTime(a.next_inspection_at_ms) }}</span>
                 </span>
               </div><div class="tags"><span class="tag">OpenAI</span><span v-if="a.plan_type" class="tag" :class="planClass(a.plan_type)">{{ a.plan_type }}</span><span v-if="!a.enabled" class="tag">已停用</span><span v-if="a.state.verdict==='degraded'" class="tag warn">巡检降级</span><span v-else-if="a.state.verdict==='normal'" class="tag inspection-normal">巡检正常</span></div></div>
-              <div class="latest"><template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />测试中</span></template><template v-else-if="last(a)"><div class="latest-top"><span class="verdict" :class="resultKind(last(a))"><UiIcon :name="resultIcon(last(a))" />{{ resultLabel(last(a)) }}</span><span class="model-meta meta mono" :title="last(a)?.model+' / '+last(a)?.effort">{{ last(a)?.model }} / {{ last(a)?.effort }}</span></div><div class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((last(a)?.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric" title="输入 Token"><UiIcon name="arrow-down" />{{ last(a)?.input_tokens ?? '—' }}</span><span class="metric" title="输出 Token"><UiIcon name="arrow-up" />{{ last(a)?.output_tokens ?? '—' }}</span></div></template><span v-else class="none">尚未测试</span></div>
-              <div class="row-meta" :class="{untested:!last(a)}"><div class="rate"><b class="mono">{{ rate(a) }}</b><small v-if="graded(a).length" class="mono">{{ graded(a).filter(r=>r.ok).length }}/{{ graded(a).length }}</small></div><div class="marks" aria-label="最近 20 次测试"><button v-for="r in a.state.results" :key="answerId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === answerId(a,r) ? 'active-result-details' : undefined"
+              <div class="latest"><template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />测试中</span></template><template v-else-if="latest"><div class="latest-top"><span class="verdict" :class="textVerdict(textMode, latest).kind"><UiIcon :name="textVerdict(textMode, latest).icon" />{{ textVerdict(textMode, latest).label }}</span><span class="model-meta meta mono" :title="latest?.model+' / '+latest?.effort">{{ latest?.model }} / {{ latest?.effort }}</span></div><div class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((latest?.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric" title="输入 Token"><UiIcon name="arrow-down" />{{ latest?.input_tokens ?? '—' }}</span><span class="metric" title="输出 Token"><UiIcon name="arrow-up" />{{ latest?.output_tokens ?? '—' }}</span></div></template><span v-else class="none">尚未测试</span></div>
+              <div class="row-meta" :class="{untested:!latest}"><div class="rate"><b class="mono">{{ score.rate }}</b><small v-if="score.total" class="mono">{{ score.passed }}/{{ score.total }}</small></div><div class="marks" aria-label="最近 20 次测试"><button v-for="r in records" :key="answerId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === answerId(a,r) ? 'active-result-details' : undefined"
                 @mouseenter="showTip($event,a,r)" @mouseleave="hideTip"
-                @focus="showTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+resultLabel(r)" @click.stop="expanded.includes(a.account_id) || (expanded=toggle(expanded,a.account_id))"><UiIcon :name="resultIcon(r)" class="mark" :class="[resultKind(r),{dim:!scopedResult(r)}]" /></button></div><label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label><div class="inspection-cell" @click.stop><label class="switch" :title="'下次巡检 '+time(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div></div>
-              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch" @click.stop="runSingle('candy', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
+                @focus="showTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+textVerdict(textMode, r).label" @click.stop="textPage.expanded.includes(a.account_id) || (textPage.expanded=toggle(textPage.expanded,a.account_id))"><UiIcon :name="textVerdict(textMode, r).icon" class="mark" :class="[textVerdict(textMode, r).kind,{dim:!scopedResult(r)}]" /></button></div><label class="switch" title="账号启停在账号管理中调整" @click.stop><input type="checkbox" role="switch" :checked="a.enabled" :aria-label="a.name+' 账号启用状态（只读）'" disabled /></label><div class="inspection-cell" @click.stop><label class="switch" :title="'下次巡检 '+time(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div></div>
+              <button class="btn" type="button" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch" @click.stop="runSingle(textMode, a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</button>
             </div>
-            <section v-if="expanded.includes(a.account_id)" :id="'history-'+a.account_id" class="history-panel"><div class="history-title">历史记录 <span class="meta">下次巡检 {{ time(a.next_inspection_at_ms) }}</span></div><div class="result-history"><div v-if="!history(a).length" class="none">暂无测试记录</div><article v-for="r in history(a)" :key="answerId(a,r)" class="history-card"><div class="history-card-head record-meta"><div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div><span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric">输入 {{ r.input_tokens ?? '—' }}</span><span class="metric">输出 {{ r.output_tokens ?? '—' }}</span><span class="metric">推理 {{ r.reasoning_tokens ?? '—' }}</span></span></div><div class="history-card-body"><div class="answer" :class="{expanded:answerExpanded.includes(answerId(a,r))}"><span class="verdict" :class="resultKind(r)"><UiIcon :name="resultIcon(r)" />{{ resultLabel(r) }}</span><button class="answer-toggle" type="button" :aria-expanded="answerExpanded.includes(answerId(a,r))" @click="answerExpanded=toggle(answerExpanded,answerId(a,r))"><UiIcon name="chevron-right" class="chev" />{{ answerExpanded.includes(answerId(a,r)) ? '收起' : '展开' }}</button><div class="answer-content" :class="r.error ? 'error' : 'markdown'"><template v-if="r.error">{{ r.error }}</template><ZMarkdown v-else :source="r.answer || ''" /></div></div></div></article></div></section>
+            <section v-if="textPage.expanded.includes(a.account_id)" :id="'history-'+a.account_id" class="history-panel"><div class="history-title">历史记录 <span class="meta">下次巡检 {{ time(a.next_inspection_at_ms) }}</span></div><div class="result-history"><div v-if="!records.length" class="none">暂无测试记录</div><article v-for="r in [...records].reverse()" :key="answerId(a,r)" class="history-card"><div class="history-card-head record-meta"><div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div><span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric">输入 {{ r.input_tokens ?? '—' }}</span><span class="metric">输出 {{ r.output_tokens ?? '—' }}</span><span class="metric">推理 {{ r.reasoning_tokens ?? '—' }}</span></span></div><div class="history-card-body"><div class="answer" :class="{expanded:answerExpanded.includes(answerId(a,r))}"><span class="verdict" :class="textVerdict(textMode, r).kind"><UiIcon :name="textVerdict(textMode, r).icon" />{{ textVerdict(textMode, r).label }}</span><button class="answer-toggle" type="button" :aria-expanded="answerExpanded.includes(answerId(a,r))" @click="answerExpanded=toggle(answerExpanded,answerId(a,r))"><UiIcon name="chevron-right" class="chev" />{{ answerExpanded.includes(answerId(a,r)) ? '收起' : '展开' }}</button><div class="answer-content" :class="r.error ? 'error' : 'markdown'"><template v-if="r.error">{{ r.error }}</template><template v-else-if="textMode==='tibo'">{{ r.answer }}</template><ZMarkdown v-else :source="r.answer || ''" /></div></div></div></article></div></section>
           </article>
         </section>
       </section>
@@ -615,13 +628,14 @@ onUpdated(() => {
               </div>
               <p class="settings-note" aria-live="polite">
                 <template v-if="draft.inspection_mode === 'candy'">使用糖果题自动巡检：首次答对（输出 21）即结束本轮并标记正常，连续达到测试次数仍答错则标记降级，请求失败不判降级。</template>
+                <template v-else-if="draft.inspection_mode === 'tibo'">返回 True 即标记正常；连续返回 False 达到次数上限才标记降级。其他回答或请求失败会结束本轮，不改变原判定。</template>
                 <template v-else-if="draft.inspection_mode === 'pelican'">每轮按所选题目和模型生成一幅画，保存在「绘图」历史中，供人工检查。</template>
                 <template v-else>使用音频快检自动巡检：固定向 <b class="mono">{{ audioModel }}</b> 发送单次 0.5 秒 A1 WAV 音频（low 推理，不重试）。上游明确返回 400 不支持音频即标记降级，完整完成标记正常，其余异常不判降级。</template>
               </p>
             </div>
             <p class="settings-note settings-span">自动巡检遵循上方的时段设置；手动测试不受巡检时段限制。</p>
             <label class="field"><span>最短等待（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required aria-label="最短等待分钟" /></label><label class="field"><span>最长等待（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required aria-label="最长等待分钟" /></label>
-            <label v-if="draft.inspection_mode === 'candy'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
+            <label v-if="draft.inspection_mode === 'candy' || draft.inspection_mode === 'tibo'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
             <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>绘图题目</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检绘图题目"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
             <label v-else class="field"><span>每账户请求次数</span><input value="固定 1 次（不重试）" readonly aria-label="音频快检次数" /></label>
             <label class="field"><span>账户分组</span><span class="native-select"><select v-model="draft.group_id" aria-label="巡检账户分组"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>

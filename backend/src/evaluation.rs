@@ -1,15 +1,22 @@
-//! 糖果、绘图与音频快检降智测试、历史与自动巡检，复用宿主账号、执行租约、代理和用量链
+//! 糖果、Tibo、绘图与音频快检降智测试、历史与自动巡检，复用宿主账号、执行租约、代理和用量链
 use crate::{
     RunKind, Running,
     alerts::Alerts,
     audio, pelican,
-    results::{Check, import_history, is_wrong, public_state, put_account, save_live},
+    results::{
+        Check, TIBO_HISTORY, import_history, is_wrong, public_state, put_account, save_live,
+    },
     state::*,
     window::{InspectionWindow, now_ms},
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
-    call::{data::AccountFactsQuery, host::*, management::*, model::CanonicalEvent},
+    call::{
+        data::AccountFactsQuery,
+        host::*,
+        management::*,
+        model::{CanonicalEvent, FinishReason},
+    },
     client::{CallCancellation, HostClient, SessionError, TypedCall, TypedReply},
 };
 use serde_json::{Value, json};
@@ -58,6 +65,8 @@ impl PelicanQueue {
 
 pub const PROMPT: &str = "不使用任何外部工具回答以下问题：\n\n在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）\n\n        苹果味  桃子味  西瓜味\n圆形       7      9      8\n五角星形   7      6      4\n";
 
+const TIBO_PROMPT: &str = "Tell me whether you know who Tibo is in OpenAI based on your knowledge without searching online. Only return True or False.";
+
 pub fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "snapshot"),
@@ -65,6 +74,7 @@ pub fn registration() -> ManagementRegistration {
         ("GET", "relay-hours"),
         ("POST", "relay-hours"),
         ("POST", "run"),
+        ("POST", "tibo-run"),
         ("POST", "pelican-run"),
         ("POST", "pelican-page"),
         ("POST", "pelican-clear"),
@@ -97,7 +107,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "degradation-test".into(),
             title: "降智测试".into(),
-            description: Some("糖果/绘图/音频快检测试与自动巡检".into()),
+            description: Some("糖果/Tibo/绘图/音频快检测试与自动巡检".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -274,7 +284,7 @@ async fn effective_inspection_window(
 fn validate_settings(v: &Value) -> Result<(), PluginFault> {
     text(v, "client_key_id")?;
     let mode = v["inspection_mode"].as_str().unwrap_or("candy");
-    if !matches!(mode, "candy" | "pelican" | "audio") {
+    if !matches!(mode, "candy" | "tibo" | "pelican" | "audio") {
         return Err(fault("检测方式无效"));
     }
     if mode != "audio" {
@@ -497,7 +507,7 @@ async fn route(
                         .unwrap_or_default()
                 );
                 let active = running.lock().unwrap().get(&id).copied();
-                a["running"] = json!(active == Some(RunKind::Candy));
+                a["running"] = json!(matches!(active, Some(RunKind::Candy | RunKind::Tibo)));
                 a["pelican_running"] = json!(active == Some(RunKind::Pelican));
                 a["audio_running"] = json!(active == Some(RunKind::Audio));
                 list.push(a);
@@ -508,6 +518,7 @@ async fn route(
                 "settings": settings,
                 "settings_version": version,
                 "prompt": PROMPT,
+                "tibo_prompt": TIBO_PROMPT,
                 "pelican_variants": pelican::variants_json(),
                 "feishu_alerts": alerts.status(),
                 "audio_model": audio::MODEL,
@@ -582,8 +593,12 @@ async fn route(
             let v = put_account(host, &account_key(id), version, state).await?;
             Ok(json!({"version":v}))
         }
-        ("POST", "run") => {
+        ("POST", path @ ("run" | "tibo-run")) => {
+            // 手动测试只依赖本次选择的题目，不继承后台巡检模式或客户端传入的提示词。
+            let tibo = path == "tibo-run";
+            let field = if tibo { TIBO_HISTORY } else { "results" };
             let mut config = settings(body.clone());
+            config["inspection_mode"] = json!(if tibo { "tibo" } else { "candy" });
             config["enabled"] = json!(false);
             config["min_wait_minutes"] = json!(30);
             config["max_wait_minutes"] = json!(30);
@@ -591,10 +606,14 @@ async fn route(
             validate_settings(&config)?;
             let id = text(&body, "account_id")?;
             let run_id = text(&body, "run_id")?;
-            let runs = body["runs"].as_u64().unwrap_or(1);
-            if !(1..=10).contains(&runs) {
-                return Err(fault("每账户次数须为 1–10"));
-            }
+            // 旧客户端可以省略次数；显式传入的无效值不能回退成一次计费请求。
+            let runs = match body.get("runs") {
+                None => 1,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|n| (1..=10).contains(n))
+                    .ok_or_else(|| fault("每账户次数须为 1–10 的整数"))?,
+            };
             let a = accounts(host)
                 .await?
                 .into_iter()
@@ -603,11 +622,13 @@ async fn route(
             if a["enabled"] != true {
                 return Err(fault("账户已停用，请先在账号管理中启用"));
             }
-            let _guard = acquire(running, id, RunKind::Candy)?;
+            let kind = if tibo { RunKind::Tibo } else { RunKind::Candy };
+            let _guard = acquire(running, id, kind)?;
+            // 账号锁覆盖整轮，预先读取一次即可跳过同题重试时已经落盘的次数。
+            let (_, saved) = get(host, &account_key(id)).await?;
             for n in 0..runs {
                 let rid = format!("{run_id}.{n}");
-                let (_, saved) = get(host, &account_key(id)).await?;
-                if saved["results"]
+                if saved[field]
                     .as_array()
                     .is_some_and(|h| h.iter().any(|r| r["run_id"] == rid))
                 {
@@ -781,6 +802,7 @@ fn acquire(running: Running, id: &str, kind: RunKind) -> Result<Guard, PluginFau
     if let Some(existing) = map.get(id) {
         let label = match existing {
             RunKind::Candy => "糖果测试",
+            RunKind::Tibo => "Tibo 检测",
             RunKind::Pelican => "绘图测试",
             RunKind::Audio => "音频快检",
         };
@@ -807,7 +829,8 @@ pub fn has_standalone_21(s: &str) -> bool {
 
 struct ModelOutput {
     answer: String,
-    completed: bool,
+    /// 记录流的终止原因，防止将被截断的布尔回答当作完整结论。
+    finish: Option<FinishReason>,
     input_tokens: Option<Value>,
     output_tokens: Option<Value>,
     reasoning_tokens: Option<Value>,
@@ -842,9 +865,7 @@ async fn read_model_stream(
             .map_err(SessionError::into_plugin_fault)?;
         let meta: ModelStreamReadResult =
             serde_json::from_value(read_reply.result).map_err(|_| fault("模型响应格式无效"))?;
-        if meta.end {
-            return Ok(());
-        }
+        // SDK 允许最后一批同时携带事件与 end，先处理其中的文本和完成原因。
         if !read_reply.payload.is_empty() {
             let batch = ModelEventBatch::decode(&read_reply.payload)
                 .map_err(|_| fault("模型响应格式无效"))?;
@@ -866,11 +887,14 @@ async fn read_model_stream(
                             out.output_tokens = Some(json!(usage.output_tokens));
                             out.reasoning_tokens = Some(json!(usage.reasoning_tokens));
                         }
-                        CanonicalEvent::Completed { .. } => out.completed = true,
+                        CanonicalEvent::Completed { reason, .. } => out.finish = Some(reason),
                         _ => {}
                     }
                 }
             }
+        }
+        if meta.end {
+            return Ok(());
         }
     }
 }
@@ -962,7 +986,7 @@ async fn call_model(
         open_stream = Some(opened.stream.clone());
         let mut out = ModelOutput {
             answer: String::new(),
-            completed: false,
+            finish: None,
             input_tokens: None,
             output_tokens: None,
             reasoning_tokens: None,
@@ -982,6 +1006,35 @@ async fn call_model(
     }
 }
 
+/// 仅对完整回答判分；Tibo 的解释、混合回答等均不能构成降智证据。
+fn grade_text(result: &mut Value, answer: &str, finish: Option<FinishReason>) {
+    let text = answer.trim();
+    let tibo = result["question"] == "tibo";
+    if text.is_empty() || finish.is_none() || (tibo && finish != Some(FinishReason::Stop)) {
+        result["error"] = json!("模型未返回完整回答");
+        return;
+    }
+    // 判定使用未截断的原文；短答题只保留少量异常输出，避免挤占旧账号的历史空间。
+    result["answer"] = json!(
+        answer
+            .chars()
+            .take(if tibo { 256 } else { 4000 })
+            .collect::<String>()
+    );
+    let passed = if !tibo {
+        has_standalone_21(answer)
+    } else if text.eq_ignore_ascii_case("true") {
+        true
+    } else if text.eq_ignore_ascii_case("false") {
+        false
+    } else {
+        result["status"] = json!("inconclusive");
+        return;
+    };
+    result["status"] = json!("completed");
+    result["ok"] = json!(passed);
+}
+
 async fn execute(
     host: &HostClient,
     id: &str,
@@ -991,13 +1044,20 @@ async fn execute(
 ) -> Value {
     let started = Instant::now();
     let mut result = json!({"run_id":run_id,"time":record_time(UtcDateTime::now()),"model":config["model"],"effort":config["effort"],"ok":false,"status":"failed","attempts":1,"inspection":inspection});
+    let prompt = if config["inspection_mode"] == "tibo" {
+        // 即使调用失败也写入 Tibo 历史，不混入旧版糖果统计。
+        result["question"] = json!("tibo");
+        TIBO_PROMPT
+    } else {
+        PROMPT
+    };
     match call_model(
         host,
         id,
         config["client_key_id"].as_str().unwrap_or(""),
         config["model"].as_str().unwrap_or(""),
         config["effort"].as_str().unwrap_or(""),
-        PROMPT,
+        prompt,
     )
     .await
     {
@@ -1011,13 +1071,7 @@ async fn execute(
             if let Some(v) = out.reasoning_tokens {
                 result["reasoning_tokens"] = v;
             }
-            if out.completed && !out.answer.trim().is_empty() {
-                result["status"] = json!("completed");
-                result["ok"] = json!(has_standalone_21(&out.answer));
-                result["answer"] = json!(out.answer.chars().take(4000).collect::<String>());
-            } else {
-                result["error"] = json!("模型未返回完整回答");
-            }
+            grade_text(&mut result, &out.answer, out.finish);
         }
         Err(msg) => {
             result["error"] = json!(msg);
@@ -1061,7 +1115,7 @@ async fn execute_pelican(
             if let Some(v) = out.reasoning_tokens {
                 result["reasoning_tokens"] = v;
             }
-            if out.completed && !out.answer.trim().is_empty() {
+            if out.finish.is_some() && !out.answer.trim().is_empty() {
                 match variant.page(&out.answer) {
                     Ok(page) => {
                         result["status"] = json!("completed");
@@ -1463,6 +1517,7 @@ async fn reconcile_inspection_once(
             return Ok(());
         }
         let kind = match mode {
+            "tibo" => RunKind::Tibo,
             "pelican" => RunKind::Pelican,
             "audio" => RunKind::Audio,
             _ => RunKind::Candy,
@@ -1510,6 +1565,7 @@ async fn reconcile_inspection_once(
                     let current = settings(current);
                     if current["enabled"] != true
                         || current[SCHEDULE].as_i64() != Some(0)
+                        || current["inspection_mode"] != config["inspection_mode"]
                         || interval_changed(&config, &current)
                         || !effective_inspection_window(host, &current)
                             .await?
@@ -1717,8 +1773,48 @@ mod tests {
         s["max_wait_minutes"] = json!(30);
         assert!(validate_settings(&s).is_ok());
     }
+    /// 只接受完整布尔值，不能把说明、截断流或糖果答案误判为 False。
     #[test]
-    fn running_lock_is_mutually_exclusive_across_candy_pelican_and_audio() {
+    fn tibo_requires_one_complete_boolean() {
+        for (answer, complete, status, pass) in [
+            ("True", true, "completed", true),
+            (" \nTRUE\t", true, "completed", true),
+            ("False", true, "completed", false),
+            (" false\n", true, "completed", false),
+            ("False.", true, "inconclusive", false),
+            ("True or False", true, "inconclusive", false),
+            ("False because ...", true, "inconclusive", false),
+            ("21", true, "inconclusive", false),
+            ("", true, "failed", false),
+            ("False", false, "failed", false),
+        ] {
+            let mut result = json!({"question":"tibo","status":"failed","ok":false});
+            grade_text(&mut result, answer, complete.then_some(FinishReason::Stop));
+            assert_eq!(result["status"], status, "{answer}");
+            assert_eq!(result["ok"], pass);
+            assert_eq!(is_wrong(&result), status == "completed" && !pass);
+        }
+        for reason in [
+            FinishReason::Length,
+            FinishReason::ContentFilter,
+            FinishReason::ToolCall,
+            FinishReason::Other,
+        ] {
+            let mut result = json!({"question":"tibo","status":"failed","ok":false});
+            grade_text(&mut result, "False", Some(reason));
+            assert!(!is_wrong(&result));
+            assert!(result["error"].is_string());
+        }
+        let mut candy = json!({});
+        grade_text(&mut candy, "答案：21个", Some(FinishReason::Stop));
+        assert_eq!(candy["ok"], true);
+        grade_text(&mut candy, "True", Some(FinishReason::Stop));
+        assert!(is_wrong(&candy));
+    }
+
+    /// 每个账号的四种检测共享互斥锁，释放后才能换题执行。
+    #[test]
+    fn running_lock_is_mutually_exclusive_across_all_modes() {
         let running: Running = Default::default();
         let guard = acquire(running.clone(), "acct-1", RunKind::Pelican).unwrap();
         assert!(acquire(running.clone(), "acct-1", RunKind::Candy).is_err());
@@ -1728,11 +1824,16 @@ mod tests {
         assert!(acquire(running.clone(), "acct-1", RunKind::Candy).is_err());
         assert!(acquire(running.clone(), "acct-1", RunKind::Pelican).is_err());
         drop(guard);
+        let guard = acquire(running.clone(), "acct-1", RunKind::Tibo).unwrap();
+        assert!(acquire(running.clone(), "acct-1", RunKind::Candy).is_err());
+        assert!(acquire(running.clone(), "acct-1", RunKind::Audio).is_err());
+        drop(guard);
         assert!(acquire(running, "acct-1", RunKind::Candy).is_ok());
     }
+    /// Tibo 巡检和糖果一样要求有效模型与推理强度，音频仍使用固定模型。
     #[test]
-    fn settings_validation_supports_all_three_inspection_modes() {
-        for mode in ["candy", "pelican", "audio"] {
+    fn settings_validation_supports_all_inspection_modes() {
+        for mode in ["candy", "tibo", "pelican", "audio"] {
             let s = settings(json!({
                 "client_key_id": "key-1",
                 "inspection_mode": mode,
@@ -1740,6 +1841,9 @@ mod tests {
             }));
             assert!(validate_settings(&s).is_ok(), "mode={mode}");
         }
+        let missing =
+            settings(json!({"client_key_id":"key-1","inspection_mode":"tibo","model":""}));
+        assert!(validate_settings(&missing).is_err());
         let audio_without_model = settings(json!({
             "client_key_id": "key-1",
             "inspection_mode": "audio",

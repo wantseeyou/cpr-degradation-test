@@ -251,7 +251,7 @@ details.problem[open] summary .chev, .row.open .toggle .chev { transform: rotate
 /* Credential lists and history alignment */
 /* Short columns are fixed. Credential, result and model tracks share the rest equally up to their caps;
    any remaining space is spread evenly across the gaps. */
-#candy-panel { --toolbar-columns: minmax(120px, 180px) 200px 120px 84px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) 56px var(--marks-width) var(--switch-width) 104px var(--action-width); }
+:is(#candy-panel, #tibo-panel) { --toolbar-columns: minmax(120px, 180px) 200px 120px 84px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) 56px var(--marks-width) var(--switch-width) 104px var(--action-width); }
 #fingerprint-panel { --toolbar-columns: minmax(120px, 180px) 200px 84px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) minmax(104px, 160px) 84px var(--switch-width) var(--action-width); }
 #pelican-panel { --toolbar-columns: minmax(120px, 180px) minmax(145px, 185px) 120px 135px minmax(138px, 1fr); --preview-scale: .15; --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) calc(800px * var(--preview-scale)) var(--switch-width) var(--action-width); }
 #siwc-panel { --toolbar-columns: minmax(120px, 180px) 200px minmax(0, 1fr); --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) minmax(104px, 160px) 84px var(--switch-width) var(--action-width); }
@@ -467,7 +467,7 @@ dialog::backdrop { background: rgb(0 0 0 / 35%); }
 }
 @media (max-width: 768px) {
   :root { --list-padding: 16px; }
-  .page-navigation .tab { padding: 0 12px; }
+  .page-navigation .tab { padding: 0 clamp(5px, 2vw, 12px); }
   .list-head { display: none; }
   .list-row {
     --outcome-size: 30px; grid-template-columns: var(--list-checkbox) minmax(0, 1fr) auto; row-gap: 14px; padding-block: 16px;
@@ -480,7 +480,7 @@ dialog::backdrop { background: rgb(0 0 0 / 35%); }
   .row-meta { grid-area: meta; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; padding-left: var(--credential-indent); }
   .row-meta.untested > :not(.switch):not(.inspection-cell) { display: none; }
   .row-meta > .switch { align-self: flex-end; margin-left: auto; }
-  #candy-panel .row-meta > :is(.switch, .inspection-cell), #audio-panel .row-meta > :is(.switch, .inspection-cell) { align-self: flex-start; }
+  :is(#candy-panel, #tibo-panel) .row-meta > :is(.switch, .inspection-cell), #audio-panel .row-meta > :is(.switch, .inspection-cell) { align-self: flex-start; }
   .row-meta > .switch::before { content: "启用"; }
   .inspection-cell .switch::before { content: "启用自动巡检"; }
   .row-meta > .marks { flex: 1; }
@@ -521,7 +521,7 @@ button,input,select,summary { -webkit-tap-highlight-color:transparent; }
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 header h1 { display:flex; align-items:center; gap:10px; }
 header h1>.icon { width:24px; height:24px; color:var(--accent-ink); }
-#candy-panel { --credential-track:minmax(130px,1fr); --result-track:minmax(160px,1fr); --marks-width:150px; --list-gap:12px; }
+:is(#candy-panel, #tibo-panel) { --credential-track:minmax(130px,1fr); --result-track:minmax(160px,1fr); --marks-width:150px; --list-gap:12px; }
 #pelican-panel { --credential-track:minmax(150px,1fr); --result-track:minmax(180px,1fr); --list-gap:12px; }
 #audio-panel { --toolbar-columns: minmax(120px, 180px) minmax(180px, 220px) minmax(160px, 200px) minmax(0, 1fr); --credential-track:minmax(140px,1fr); --result-track:minmax(180px,1fr); --marks-width:160px; --list-gap:12px; --list-columns: var(--list-checkbox) var(--credential-track) var(--result-track) var(--marks-width) var(--switch-width) 104px var(--action-width); }
 #audio-panel input[readonly], .settings-card input[readonly] { background:var(--sunken); color:var(--muted); cursor:default; }
@@ -555,12 +555,12 @@ header h1>.icon { width:24px; height:24px; color:var(--accent-ink); }
 .answer-content>div { color:inherit; font:inherit; }
 .latest-top { flex-wrap:wrap; }
 @media(min-width:769px) and (max-width:1199px) {
- #candy-panel { --list-gap:10px; --marks-width:100px; --action-width:76px; --list-padding:16px; --credential-track:minmax(100px,1fr); --result-track:minmax(120px,1fr); }
+ :is(#candy-panel, #tibo-panel) { --list-gap:10px; --marks-width:100px; --action-width:76px; --list-padding:16px; --credential-track:minmax(100px,1fr); --result-track:minmax(120px,1fr); }
  #pelican-panel { --list-gap:10px; --action-width:76px; --list-padding:16px; --credential-track:minmax(120px,1fr); --result-track:minmax(140px,1fr); }
  #audio-panel { --list-gap:10px; --marks-width:100px; --action-width:76px; --list-padding:16px; --credential-track:minmax(110px,1fr); --result-track:minmax(140px,1fr); }
 }
 @media(min-width:769px) and (max-width:1000px) {
- #candy-panel { --marks-width:76px; --list-gap:8px; --credential-track:minmax(90px,1fr); --result-track:minmax(100px,1fr); --list-columns:var(--list-checkbox) var(--credential-track) var(--result-track) 44px var(--marks-width) 32px 80px var(--action-width); }
+ :is(#candy-panel, #tibo-panel) { --marks-width:76px; --list-gap:8px; --credential-track:minmax(90px,1fr); --result-track:minmax(100px,1fr); --list-columns:var(--list-checkbox) var(--credential-track) var(--result-track) 44px var(--marks-width) 32px 80px var(--action-width); }
  #audio-panel { --marks-width:76px; --list-gap:8px; --credential-track:minmax(100px,1fr); --result-track:minmax(120px,1fr); --list-columns:var(--list-checkbox) var(--credential-track) var(--result-track) var(--marks-width) 32px 80px var(--action-width); }
  #toolbar { grid-template-columns:minmax(100px,1fr) minmax(160px,1.4fr) 100px 78px auto; gap:12px; }
  #audio-toolbar { grid-template-columns:minmax(100px,1fr) minmax(150px,1.2fr) minmax(130px,1fr) auto; gap:12px; }

@@ -97,6 +97,86 @@ fn manual(round: &str, runs: u64) -> Check<'_> {
     Check::Manual { round, runs }
 }
 
+/// 相同轮次编号在两道题下互不去重；只有同题整轮 False 才发送一张匿名卡片。
+#[tokio::test]
+async fn tibo_keeps_separate_history_claims_and_rounds() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    let key = account_key("demo");
+    save_live(&store, &alerts, "demo", &candy("r.0"), None, manual("r", 1))
+        .await
+        .unwrap();
+    let candy_card = rx.try_recv().unwrap();
+    let mut record = candy("r.0");
+    record["question"] = json!("tibo");
+    record["answer"] = json!("False");
+    save_live(&store, &alerts, "demo", &record, None, manual("r", 2))
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(
+        public_state(store.row(&key))[TIBO_HISTORY][0]
+            .get(SIZE)
+            .is_none()
+    );
+    record["run_id"] = json!("r.1");
+    store.conflicts(&key, 1);
+    for _ in 0..2 {
+        save_live(&store, &alerts, "demo", &record, None, manual("r", 2))
+            .await
+            .unwrap();
+    }
+    let card = rx.try_recv().unwrap();
+    assert_ne!(candy_card.uuid, card.uuid);
+    let text = card.content.to_string();
+    assert!(text.contains("Tibo") && text.contains("2 次均返回 False"));
+    assert!(!text.contains("糖果") && !text.contains("private"));
+    assert!(rx.try_recv().is_err());
+    let row = public_state(store.row(&key));
+    assert_eq!(row["results"], json!([candy("r.0")]));
+    assert_eq!(row[TIBO_HISTORY].as_array().unwrap().len(), 2);
+    assert!(row["verdict"].is_null());
+}
+
+/// 非布尔回复中断降级证据，Tibo 记录滚动时不得清除旧糖果历史。
+#[tokio::test]
+async fn tibo_skips_inconclusive_round_and_preserves_candy() {
+    let store = Fake::default();
+    let (alerts, rx) = channel();
+    let key = account_key("demo");
+    store
+        .write(
+            &key,
+            None,
+            json!({"results":[candy("old")],"verdict":"normal"}),
+        )
+        .await
+        .unwrap();
+    for i in 0..22 {
+        let mut record = candy(&format!("r{}.{}", i / 2, i % 2));
+        record["question"] = json!("tibo");
+        record["answer"] = json!(if i % 2 == 0 { "Maybe" } else { "false" });
+        if i % 2 == 0 {
+            record["status"] = json!("inconclusive");
+        }
+        save_live(
+            &store,
+            &alerts,
+            "demo",
+            &record,
+            None,
+            manual(&format!("r{}", i / 2), 2),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(rx.try_recv().is_err());
+    let row = public_state(store.row(&key));
+    assert_eq!(row[TIBO_HISTORY].as_array().unwrap().len(), 20);
+    assert_eq!(row["results"], json!([candy("old")]));
+    assert_eq!(row["verdict"], "normal");
+}
+
 #[tokio::test]
 async fn manual_batch_per_account_resume_and_independent_rounds() {
     let store = Fake::default();
@@ -632,7 +712,7 @@ async fn hard_limit_reclaims_only_oldest_metadata_never_business_data() {
             assert!(after.get(CLAIMS).is_none());
         }
         assert!(rx.try_recv().is_err());
-        merge_history(&mut before, std::slice::from_ref(&r));
+        merge_history(&mut before, "results", std::slice::from_ref(&r));
         assert_eq!(public_state(after), public_state(before));
     }
 }

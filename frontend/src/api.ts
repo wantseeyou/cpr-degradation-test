@@ -3,7 +3,8 @@ export interface Result {
   answer?: string; error?: string; skipped?: boolean; duration_ms?: number; input_tokens?: number
   output_tokens?: number; reasoning_tokens?: number; inspection?: boolean
 }
-export type InspectionMode = 'candy' | 'pelican' | 'audio'
+export type TextMode = 'candy' | 'tibo'
+export type InspectionMode = TextMode | 'pelican' | 'audio'
 export interface AudioResult {
   run_id: string; time: string; model: string; effort: string; sample_id?: string
   status: string; ok: boolean; audio_result: 'accepted' | 'unsupported' | 'inconclusive'
@@ -15,7 +16,7 @@ export interface Account {
   account_id: string; name: string; email: string | null; alias: string; enabled: boolean; plan_type?: string
   next_inspection_at_ms?: number
   group_ids: string[]; running: boolean; version: number | null
-  state: { results?: Result[]; verdict?: string; inspection_enabled?: boolean; next_at_ms?: number }
+  state: { results?: Result[]; tibo_results?: Result[]; verdict?: string; inspection_enabled?: boolean; next_at_ms?: number }
   pelicans: PelicanResult[]; pelican_running: boolean
   audios: AudioResult[]; audio_running: boolean
 }
@@ -32,7 +33,7 @@ export interface Settings {
 }
 export interface Snapshot {
   accounts: Account[]; keys: { id: string; name: string; enabled: boolean }[]
-  settings: Settings; settings_version: number | null; prompt: string
+  settings: Settings; settings_version: number | null; prompt: string; tibo_prompt: string
   pelican_variants: { id: string; label: string; prompt: string }[]
   audio_model?: string; audio_sample_id?: string
 }

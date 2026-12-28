@@ -22,6 +22,8 @@ pub fn is_wrong(r: &Value) -> bool {
 
 const SIZE: &str = "_round_size";
 const CLAIMS: &str = "_alert_ids";
+/// 在原账号记录内单独存储 Tibo 历史，避免为快照新增宿主查询。
+pub const TIBO_HISTORY: &str = "tibo_results";
 
 pub fn import_history(saved: &mut Value, records: &[Value]) {
     let mut incoming = records.to_vec();
@@ -30,14 +32,17 @@ pub fn import_history(saved: &mut Value, records: &[Value]) {
             o.remove(SIZE);
         }
     }
-    merge_history(saved, &incoming);
+    merge_history(saved, "results", &incoming);
 }
 
 pub fn public_state(mut row: Value) -> Value {
     if let Some(o) = row.as_object_mut() {
         o.remove(CLAIMS);
     }
-    if let Some(records) = row.get_mut("results").and_then(Value::as_array_mut) {
+    for field in ["results", TIBO_HISTORY] {
+        let Some(records) = row.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
         for r in records {
             if let Some(o) = r.as_object_mut() {
                 o.remove(SIZE);
@@ -58,6 +63,11 @@ fn candidate(
         return None;
     }
     let rid = result["run_id"].as_str()?;
+    let reason = if result["question"] == "tibo" {
+        Reason::Tibo
+    } else {
+        Reason::Candy
+    };
     match *check {
         Check::Manual { round, runs } => {
             // Only the new last write may close a round. Earlier attempts
@@ -79,7 +89,7 @@ fn candidate(
                     return None;
                 }
             }
-            Card::build(id, round, Reason::Candy(runs), result)
+            Card::build(id, round, reason(runs), result)
         }
         Check::Inspection { runs, all_wrong }
             if all_wrong
@@ -87,7 +97,7 @@ fn candidate(
                 && verdict == Some("degraded")
                 && (1..=10).contains(&runs) =>
         {
-            Card::build(id, rid, Reason::Candy(runs), result)
+            Card::build(id, rid, reason(runs), result)
         }
         Check::Audio if verdict == Some("degraded") && result["audio_result"] == "unsupported" => {
             Card::build(id, rid, Reason::Audio, result)
@@ -96,7 +106,7 @@ fn candidate(
     }
 }
 
-// Keep the most recent claims across both modes on the account. For audio
+// Keep the most recent claims across all modes on the account. For audio
 // the verdict CAS is the final business write, not the earlier history CAS.
 fn claim(row: &mut Value, card: &Card) -> bool {
     let mut ids = row[CLAIMS].as_array().cloned().unwrap_or_default();
@@ -125,7 +135,10 @@ fn shed(row: &mut Value, active: Option<&str>, include_protected: bool) -> Optio
     {
         return Some(ids.remove(0).to_string().len() + 1);
     }
-    if let Some(records) = row.get_mut("results").and_then(Value::as_array_mut) {
+    for field in ["results", TIBO_HISTORY] {
+        let Some(records) = row.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
         for r in records {
             if active.is_some() && round_of(r) == active {
                 continue;
@@ -253,6 +266,12 @@ pub async fn save_live(
         account_key(id)
     };
     let mut record = result.clone();
+    // 去重、整轮判定和清理必须针对同一题目；旧记录没有 question，仍归糖果。
+    let field = if result["question"] == "tibo" {
+        TIBO_HISTORY
+    } else {
+        "results"
+    };
     if alerts.enabled()
         && is_wrong(result)
         && let Check::Manual { runs, .. } = check
@@ -261,14 +280,14 @@ pub async fn save_live(
     }
     for _ in 0..5 {
         let (v, mut row) = store.read(&key).await?;
-        if row["results"]
+        if row[field]
             .as_array()
             .is_some_and(|rs| rs.iter().any(|r| r["run_id"] == record["run_id"]))
         {
             return Ok(());
         }
-        merge_history(&mut row, std::slice::from_ref(&record));
-        let history = row["results"].as_array().unwrap();
+        merge_history(&mut row, field, std::slice::from_ref(&record));
+        let history = row[field].as_array().unwrap();
         let pending = if alerts.enabled() && history.contains(&record) {
             candidate(id, &record, verdict, &check, history)
         } else {
@@ -288,7 +307,7 @@ pub async fn save_live(
                 if record["run_id"] == format!("{round}.{}", runs.saturating_sub(1)) {
                     // Once closed, the durable claim replaces the temporary
                     // provenance; a replay is not a new last write.
-                    for r in row["results"].as_array_mut().unwrap() {
+                    for r in row[field].as_array_mut().unwrap() {
                         if round_of(r) == Some(round)
                             && let Some(o) = r.as_object_mut()
                         {
