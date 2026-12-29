@@ -2,6 +2,7 @@
 mod alerts;
 mod audio;
 mod evaluation;
+mod groups;
 mod hours;
 mod pelican;
 mod relay;

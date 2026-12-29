@@ -1,9 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accountRows, clientKeyOptions } from '../src/accountIdentity.ts'
+import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions } from '../src/accountIdentity.ts'
 
 const a = { account_id: 'acc-a', name: '运营一组', email: 'Alpha@example.com', alias: '#0123abcdef' }
 const b = { account_id: 'acc-b', name: '备用', email: null, alias: '#fedcba9876' }
+
+test('分组按 ID 去重，显示真实名称，已选巡检分组也不写死为 OpenAI', () => {
+  const ids = accountGroupIds([{ group_ids: ['grp_a', 'grp_b'] }, { group_ids: ['grp_b'] }], 'grp_b')
+  const names = { grp_a: '日常组', grp_b: '巡检组', unrelated: '无关分组' }
+  assert.deepEqual(accountGroupOptions(ids, names, false), [
+    { value: '', label: '全部 OpenAI 分组' },
+    { value: 'grp_a', label: '日常组' },
+    { value: 'grp_b', label: '巡检组' },
+  ])
+  assert.deepEqual(accountGroupOptions(ids, names, true)[2], { value: 'grp_b', label: '分组 2' })
+})
+
+test('无成员或缺少名称时保持原 ID，改名后更新显示而不改变提交值', () => {
+  const ids = accountGroupIds([], 'grp_old')
+  assert.deepEqual(accountGroupOptions(ids, {}, false)[1], { value: 'grp_old', label: 'grp_old' })
+  assert.deepEqual(accountGroupOptions(ids, { grp_old: '新名称' }, false)[1], { value: 'grp_old', label: '新名称' })
+  assert.deepEqual(accountGroupOptions(accountGroupIds([], ''), {}, false), [{ value: '', label: '全部 OpenAI 分组' }])
+})
 
 test('管理页显示名称与邮箱，兼容原账号编号和飞书别名搜索', () => {
   for (const query of ['运营', ' alpha@EXAMPLE ', 'ACC-A', '账号 #0123abcdef', '#0123ABCDEF', '0123abcdef']) {

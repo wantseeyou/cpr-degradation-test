@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
 import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict, type Outcome } from './runFeedback'
-import { accountRows, clientKeyOptions } from './accountIdentity'
+import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions } from './accountIdentity'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
 import { ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
@@ -58,7 +58,30 @@ const accounts = computed(() => {
   const group = (snapshot.value?.accounts || []).filter(a => !draft.group_id || a.group_ids.includes(draft.group_id))
   return accountRows(group, search.value, masked.value)
 })
-const groupOptions = computed(() => [{value:'',label:'全部 OpenAI 分组'}, ...[...new Set(snapshot.value?.accounts.flatMap(a=>a.group_ids) || [])].map(id=>({value:id,label:id===snapshot.value?.settings.group_id?'OpenAI':id}))])
+const groupIds = computed(() => accountGroupIds(snapshot.value?.accounts || [], draft.group_id))
+const groupNames = shallowRef<Record<string, string>>({})
+const groupError = ref('')
+const groupOptions = computed(() => accountGroupOptions(groupIds.value, groupNames.value, masked.value))
+let groupRequest = 0
+
+// 分组目录与账号快照独立读取；刷新失败保留上次名称，不阻塞检测或重置选择。
+async function loadGroupNames() {
+  const current = ++groupRequest
+  groupError.value = ''
+  if (!groupIds.value.length) {
+    groupNames.value = {}
+    return
+  }
+  try {
+    const names = await request<Record<string, string>>('group-names', { group_ids: groupIds.value })
+    // 分组变动或手动刷新可能先于旧请求完成，只采纳最后一次请求。
+    if (current === groupRequest) groupNames.value = names
+  } catch {
+    if (current === groupRequest) groupError.value = '分组名称读取失败，暂用上次名称或 ID。请点击右上角刷新。'
+  }
+}
+// 账号每五秒轮询一次，分组 ID 未变时不重复查询目录。
+watch(() => groupIds.value.join('\n'), loadGroupNames)
 const busyAccount = (a:Account) => a.running || a.pelican_running || a.audio_running || busy.value.includes(a.account_id)
 const outcome = (r?:Result) => !r ? '尚未测试' : r.error ? '请求失败' : r.skipped ? '已跳过' : r.ok ? '通过' : '未通过'
 const beijingTime = new Intl.DateTimeFormat('zh-CN', {
@@ -127,6 +150,7 @@ watch(tab, value => {
 function reload() {
   error.value = notice.value = ''
   void refresh()
+  void loadGroupNames()
   void loadModels(activeKey.value)
   if (tab.value === 'settings') relay.value?.refresh()
 }
@@ -366,6 +390,7 @@ onUpdated(() => {
         <div class="page-actions"><button id="refresh" type="button" aria-label="刷新账户和模型" title="刷新账户和模型" :aria-busy="loading" :disabled="loading" @click="reload"><UiIcon name="refresh" /></button></div>
       </div>
       <div v-if="refreshError" class="global-flash" data-tone="error" role="alert">读取账号和历史失败：{{ refreshError }}</div>
+      <div v-if="groupError" class="global-flash" data-tone="warning" role="status">{{ groupError }}</div>
       <div v-if="error" class="global-flash" data-tone="warning" role="alert"><UiIcon name="alert" /><span class="notice-message">{{ error }}</span><button class="notice-close" aria-label="隐藏错误提示" @click="error=''">×</button></div>
       <div v-if="notice" class="global-flash success" role="status"><UiIcon name="check-circle" /><span class="notice-message">{{ notice }}</span><button class="notice-close" aria-label="隐藏提示" @click="notice=''">×</button></div>
       <div v-if="modelErrors[activeKey]" class="global-flash" role="alert">{{ modelErrors[activeKey] }}</div>

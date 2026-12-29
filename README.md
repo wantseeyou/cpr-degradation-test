@@ -56,12 +56,12 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.3.0**，不自动继承其他发布者的实例或历史 |
+| 插件 | `community.degradation-test` · **v1.3.1**，不自动继承其他发布者的实例或历史 |
 | 宿主 | Codex Proxy RS `>=3.70.0, <4.0.0`，见 [plugin.json](plugin.json) |
 | 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.70.0/backend/apps/plugin-cli) |
 
 > [!IMPORTANT]
-> v1.3.0 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
+> v1.3.1 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
 
 **1. 获取源码并构建前端。** 管理页依赖宿主提供的 `window.codexProxyPlugin`，不能作为独立网站使用。
 
@@ -98,6 +98,8 @@ cpr-plugin package \
 
 > [!TIP]
 > **先选账号，再批量测试。** 未勾选账号时，工具栏显示「测试全部」，会遍历当前筛选范围内可测试的账号。勾选后按钮变为「测试所选」。每次实际调用都会消耗所选 Key 的用量。
+
+各检测页与巡检设置按 CPR 分组名称显示，筛选和保存仍使用原分组 ID。分组改名后点击右上角刷新。若名称暂时不可用，仍可用原 ID 选择，不会自动改为全部分组。
 
 糖果、Tibo、绘图和音频快检共用「仅启用」筛选。打开插件时默认只显示已启用的账号，关闭开关可查看全部账号。重新加载页面后恢复默认筛选，不改变账号状态或巡检设置。
 

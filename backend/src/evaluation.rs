@@ -70,6 +70,7 @@ const TIBO_PROMPT: &str = "Tell me whether you know who Tibo is in OpenAI based 
 pub fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "snapshot"),
+        ("POST", "group-names"),
         ("POST", "models"),
         ("GET", "relay-hours"),
         ("POST", "relay-hours"),
@@ -525,6 +526,7 @@ async fn route(
                 "audio_sample_id": audio::SAMPLE_ID,
             }))
         }
+        ("POST", "group-names") => crate::groups::names(host, &body).await,
         ("GET", "relay-hours") => crate::hours::manage(host, None).await,
         ("POST", "relay-hours") => crate::hours::manage(host, Some(body)).await,
         ("POST", "models") => {
