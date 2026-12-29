@@ -97,6 +97,40 @@ fn manual(round: &str, runs: u64) -> Check<'_> {
     Check::Manual { round, runs }
 }
 
+/// 带时区的导入历史已满时，刚完成的 UTC 记录必须可回查并能用于重试去重。
+#[tokio::test]
+async fn manual_receipt_requires_a_retained_record() {
+    let store = Fake::default();
+    let old: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "time": format!("2026-12-20T23:00:{i:02}+08:00"), "run_id":format!("old-{i}")
+            })
+        })
+        .collect();
+    store
+        .write("account.a", None, json!({"results":old}))
+        .await
+        .unwrap();
+    let (alerts, rx) = channel();
+    let record = candy("run.0");
+    for _ in 0..2 {
+        save_live(&store, &alerts, "a", &record, None, manual("run", 1))
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.row("account.a")["results"][19]["run_id"], "run.0");
+    assert_eq!(rx.try_iter().count(), 1);
+    let mut expired = candy("oldround.0");
+    expired["time"] = json!("2020-01-01T00:00:00Z");
+    assert!(
+        save_live(&store, &alerts, "a", &expired, None, manual("oldround", 1))
+            .await
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+}
+
 /// 相同轮次编号在两道题下互不去重；只有同题整轮 False 才发送一张匿名卡片。
 #[tokio::test]
 async fn tibo_keeps_separate_history_claims_and_rounds() {

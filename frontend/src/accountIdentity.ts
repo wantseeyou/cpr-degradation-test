@@ -1,10 +1,10 @@
-import type { Account, Settings, Snapshot } from './api'
+import type { Account, AccountRef, Settings, Snapshot } from './api'
 
 /** 只决定列表展示哪些账号，不改变宿主启用状态或巡检资格。 */
 export type AccountStatus = 'enabled' | 'disabled' | 'all'
 
 // 账号可同时属于多个组；空分组表示全部 OpenAI 账号，包含未绑定分组的账号。
-export function inGroup(account: Account, groupId: string) {
+export function inGroup(account: AccountRef, groupId: string) {
   return !groupId || account.group_ids.includes(groupId)
 }
 
@@ -18,7 +18,7 @@ export function inspectionExclusion(account: Account, settings: Settings) {
 }
 
 // 列表、设置草稿和已生效的巡检分组都可能暂时没有成员，仍需能显示原来的名称。
-export function accountGroupIds(accounts: Account[], ...scopes: (string | undefined)[]) {
+export function accountGroupIds(accounts: AccountRef[], ...scopes: (string | undefined)[]) {
   const ids = new Set(accounts.flatMap(a => a.group_ids))
   for (const id of scopes) if (id) ids.add(id)
   return [...ids]
@@ -36,7 +36,7 @@ export function accountGroupOptions(ids: string[], names: Record<string, string>
 }
 
 // 先按状态和原始身份筛选再生成显示文本，截图脱敏时不改变批量检测的目标。
-export function accountRows(accounts: Account[], search: string, masked: boolean, status: AccountStatus = 'all'): Account[] {
+export function accountRows(accounts: AccountRef[], search: string, masked: boolean, status: AccountStatus = 'all'): AccountRef[] {
   const query = search.trim().toLowerCase()
   return accounts.filter(a => {
     if (status !== 'all' && a.enabled !== (status === 'enabled')) return false

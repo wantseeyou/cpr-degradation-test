@@ -104,7 +104,16 @@ input[type=checkbox]:disabled { opacity: .55; cursor: not-allowed; }
 #audio-panel .accounts { --columns: 16px minmax(0,1.1fr) minmax(0,1fr) 180px 198px 62px 80px; }
 #pelican-panel .accounts { --columns: 16px minmax(0,1fr) minmax(0,1fr) 150px 198px 80px; }
 .section-head { padding: var(--space); flex-wrap: wrap; }
-.credential-head h2 { margin-right: auto; display: flex; align-items: center; gap: 8px; }
+.credential-head h2 { display: flex; align-items: center; gap: 8px; }
+.credential-head .account-status { margin-left: auto; }
+.account-pager { margin-top: 0; padding: 12px var(--space); border-top: 1px solid var(--line); }
+.page-switch { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--z-font-size); }
+.page-switch button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--z-border-radius); background: var(--sunken); }
+.page-switch button:first-of-type .icon { transform: rotate(180deg); }
+.page-switch button:disabled { color: var(--z-color-text-disabled); }
+.page-switch button:hover:not(:disabled) { background: var(--z-color-bg-text-hover); color: var(--accent); }
+.page-switch button[aria-current="page"] { color: var(--z-button-primary-color); background: var(--z-button-primary-bg); }
+.accounts [role="alert"] button, .result-history [role="alert"] button { color: var(--accent); }
 .account-status { font-size: var(--z-font-size); }
 .account-status button { padding: 0 12px; }
 .account-note { flex-basis: 100%; color: var(--muted); font-size: var(--z-font-size); }
@@ -260,6 +269,8 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   .toolbar:not(#audio-toolbar) > .field:nth-child(3), .toolbar > button { grid-column: 1 / -1; }
   .credential-head { gap: 10px; }
   .credential-head h2 { flex: 1 0 auto; }
+  .credential-head .page-switch { margin-left: auto; }
+  .credential-head .account-status { margin-left: 0; }
   .account-status button { padding: 0 8px; }
   .credential-filters { flex: 1 1 55%; }
   .credential-filters:empty { display: none; }
@@ -285,6 +296,8 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   .settings-form .settings-grid { grid-template-columns: minmax(0,1fr); }
   .settings-save button[type=submit] { flex: 1; }
   .credential-head h2 { font-size: 15px; }
+  .page-switch { gap: 4px; }
+  .credential-head .account-status { flex-basis: 100%; }
   #pelican-panel .credential-filters { flex-basis: 100%; }
   #audio-toolbar > .field:nth-child(n+3) { grid-column: 1 / -1; }
   .answer .answer-content { grid-column: 1 / -1; grid-row: 2; }

@@ -6,6 +6,45 @@ use gateway_plugin_sdk::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::OnceCell;
+
+// 每个插件进程只服务一个实例。仅缓存管理列表摘要，写入、巡检和历史详情始终直读宿主。
+type Summary = Arc<OnceCell<(Option<u64>, Value)>>;
+static SUMMARIES: LazyLock<Mutex<HashMap<String, (Instant, Summary)>>> =
+    LazyLock::new(Mutex::default);
+const SUMMARY_TTL: Duration = Duration::from_secs(60);
+const MAX_SUMMARIES: usize = 128;
+
+/// 同一状态键的并发缺页合并为一次读取；过期后重新核对宿主，避免跨进程变更长期不可见。
+pub(crate) fn summary_cell(key: &str, fresh: bool) -> Summary {
+    let mut entries = SUMMARIES.lock().unwrap();
+    let now = Instant::now();
+    if !fresh
+        && let Some((saved, cell)) = entries.get(key)
+        && now.duration_since(*saved) < SUMMARY_TTL
+    {
+        return cell.clone();
+    }
+    if entries.len() >= MAX_SUMMARIES {
+        entries.retain(|_, (saved, _)| now.duration_since(*saved) < SUMMARY_TTL);
+        if entries.len() >= MAX_SUMMARIES {
+            entries.clear();
+        }
+    }
+    let cell = Summary::default();
+    entries.insert(key.to_owned(), (now, cell.clone()));
+    cell
+}
+
+/// 移除整格，使写入前未完成的读取只能填回旧格，不能覆盖新版本。
+fn invalidate_summary(key: &str) {
+    SUMMARIES.lock().unwrap().remove(key);
+}
 
 pub fn fault(message: &str) -> PluginFault {
     PluginFault::new(ErrorCode::InvalidInput, message)
@@ -49,7 +88,7 @@ pub async fn put(
     version: Option<u64>,
     value: Value,
 ) -> Result<u64, PluginFault> {
-    let result: StatePutResult = callback(
+    let result = callback::<_, StatePutResult>(
         host,
         STATE_PUT,
         StatePutRequest {
@@ -59,8 +98,10 @@ pub async fn put(
             expected_version: version,
         },
     )
-    .await?;
-    Ok(result.version)
+    .await;
+    // 冲突或回执丢失也可能意味着宿主已变更；不使用旧摘要判断下一次写入。
+    invalidate_summary(key);
+    Ok(result?.version)
 }
 
 pub async fn delete_key(host: &HostClient, key: &str) -> Result<(), PluginFault> {
@@ -132,7 +173,15 @@ pub fn merge_history(saved: &mut Value, field: &str, incoming: &[Value]) {
             history.push(entry.clone());
         }
     }
-    history.sort_by_key(|r| r["time"].as_str().unwrap_or("").to_owned());
+    // 导入记录可能带 +08:00 等偏移；按字符串裁剪会误删更晚的 UTC 实测记录，令重试无法去重。
+    // 无法解析的旧记录保留原相对顺序，不让它们挤掉有确定时间的结果。
+    history.sort_by_cached_key(|r| {
+        time::OffsetDateTime::parse(
+            r["time"].as_str()?,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .ok()
+    });
     if history.len() > 20 {
         history.drain(..history.len() - 20);
     }
@@ -165,6 +214,35 @@ pub fn merge_pelican_history(saved: &mut Value, incoming: &[Value]) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 写入或手动刷新切换摘要版本，较早发出的慢读取不能把已失效的状态写回。
+    #[test]
+    fn invalidation_detaches_inflight_reads_and_preserves_other_keys() {
+        let key = "account.cache-test";
+        let initial = summary_cell(key, false);
+        let other = summary_cell("audio.cache-test", false);
+        assert!(Arc::ptr_eq(&initial, &summary_cell(key, false)));
+        invalidate_summary(key);
+        let new = summary_cell(key, false);
+        initial.set((Some(1), json!({"results":[]}))).unwrap();
+        assert!(new.get().is_none());
+        assert!(Arc::ptr_eq(&new, &summary_cell(key, false)));
+        assert!(!Arc::ptr_eq(&new, &summary_cell(key, true)));
+        assert!(Arc::ptr_eq(
+            &other,
+            &summary_cell("audio.cache-test", false)
+        ));
+    }
+
+    /// 模拟跨进程更新的过期边界，不等待真实时间。
+    #[test]
+    fn expired_summary_reloads_from_host() {
+        let key = "account.expired";
+        let old = summary_cell(key, false);
+        SUMMARIES.lock().unwrap().get_mut(key).unwrap().0 -= SUMMARY_TTL;
+        assert!(!Arc::ptr_eq(&old, &summary_cell(key, false)));
+    }
+
     #[test]
     fn import_preserves_new_results_and_deduplicates_retries() {
         let old = json!({"run_id":"old","time":"2026-01-01T00:00:00Z","ok":true});

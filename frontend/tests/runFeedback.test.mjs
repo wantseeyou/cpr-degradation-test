@@ -37,6 +37,7 @@ test('停用账号可按模式查看历史，弹窗最新优先且不改变列�
   assert.deepEqual(account.state.results, [old, recent])
   assert.equal(rows[1].key, historyKey(old))
   assert.notEqual(rows[0].key, rows[1].key)
+  assert.equal(historyKey({ time: 'old' }), '.old')
   for (const [mode, record] of [['tibo', tibo], ['audio', audio], ['pelican', drawing]]) {
     assert.deepEqual(historyEntries(account, mode).map(item => item.record), [record])
   }

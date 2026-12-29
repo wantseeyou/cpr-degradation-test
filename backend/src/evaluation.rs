@@ -27,6 +27,7 @@ use std::{
 };
 use time::UtcDateTime;
 
+mod browse;
 mod inspection;
 mod snapshot;
 
@@ -73,6 +74,10 @@ pub fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "snapshot"),
         ("POST", "snapshot-page"),
+        ("GET", "directory"),
+        ("POST", "directory-page"),
+        ("POST", "account-page"),
+        ("POST", "history-page"),
         ("POST", "group-names"),
         ("POST", "models"),
         ("GET", "relay-hours"),
@@ -515,11 +520,22 @@ async fn route(
         serde_json::from_slice(&call.payload).map_err(|_| fault("请求 JSON 无效"))?
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
-        ("GET", "snapshot") => snapshot::read(host, &running, alerts, None).await,
-        ("POST", "snapshot-page") => {
-            let cursor = text(&body, "cursor")?;
-            snapshot::read(host, &running, alerts, Some(cursor)).await
+        ("GET", path @ ("snapshot" | "directory")) => {
+            snapshot::read(host, &running, alerts, None, path == "directory").await
         }
+        ("POST", path @ ("snapshot-page" | "directory-page")) => {
+            let cursor = text(&body, "cursor")?;
+            snapshot::read(
+                host,
+                &running,
+                alerts,
+                Some(cursor),
+                path == "directory-page",
+            )
+            .await
+        }
+        ("POST", "account-page") => browse::summaries(host, &body).await,
+        ("POST", "history-page") => browse::history(host, &body).await,
         ("POST", "group-names") => crate::groups::names(host, &body).await,
         ("GET", "relay-hours") => crate::hours::manage(host, None).await,
         ("POST", "relay-hours") => {
@@ -617,12 +633,14 @@ async fn route(
             let _guard = acquire(running, id, kind)?;
             // 账号锁覆盖整轮，预先读取一次即可跳过同题重试时已经落盘的次数。
             let (_, saved) = get(host, &account_key(id)).await?;
+            let mut records = Vec::new();
             for n in 0..runs {
                 let rid = format!("{run_id}.{n}");
-                if saved[field]
+                if let Some(existing) = saved[field]
                     .as_array()
-                    .is_some_and(|h| h.iter().any(|r| r["run_id"] == rid))
+                    .and_then(|h| h.iter().find(|r| r["run_id"] == rid))
                 {
+                    records.push(browse::outcome(existing));
                     continue;
                 }
                 let r = execute(host, id, &config, &rid, false).await;
@@ -638,8 +656,10 @@ async fn route(
                     },
                 )
                 .await?;
+                records.push(browse::outcome(&r));
             }
-            Ok(json!({"completed":true}))
+            // 跨页批量检测不能依赖当前可见行，逐次保存成功后直接回传本轮判定依据。
+            Ok(json!({"completed":true, "records":records}))
         }
         ("POST", "pelican-run") => {
             let client_key_id = text(&body, "client_key_id")?;

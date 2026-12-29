@@ -251,6 +251,7 @@ impl Store for HostClient {
     }
 }
 
+/// 合并实时结果并在版本校验成功后投递告警；手动回执要求本轮结果确实保留在历史中。
 pub async fn save_live(
     store: &impl Store,
     alerts: &Alerts,
@@ -288,7 +289,15 @@ pub async fn save_live(
         }
         merge_history(&mut row, field, std::slice::from_ref(&record));
         let history = row[field].as_array().unwrap();
-        let pending = if alerts.enabled() && history.contains(&record) {
+        // 遇到未来时间的导入记录时不能把已经被裁剪的手动测试回报成保存成功。
+        let retained = history.contains(&record);
+        if matches!(check, Check::Manual { .. }) && !retained {
+            return Err(PluginFault::new(
+                ErrorCode::Conflict,
+                "检测已执行但记录超出历史窗口，请核对账号时间，勿重复提交",
+            ));
+        }
+        let pending = if alerts.enabled() && retained {
             candidate(id, &record, verdict, &check, history)
         } else {
             None

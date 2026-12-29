@@ -5,9 +5,9 @@ export function textRecords(state: Account['state'], mode: TextMode): Result[] {
   return (mode === 'tibo' ? state.tibo_results : state.results) ?? []
 }
 
-// 以记录本身而非列表下标定位，新增一条检测后仍能找到原先点选的回答。
+// 与后端 record_key 一致，旧导入记录没有轮次编号时仍能按时间定位。
 export function historyKey(record: Result | AudioResult | PelicanResult) {
-  return 'id' in record ? record.id : record.run_id + '.' + record.time
+  return 'id' in record ? record.id : (record.run_id ?? '') + '.' + record.time
 }
 
 // 查看记录不要求账号仍在启用；倒序只作用于弹窗，列表仍按时间正序展示。

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ZButton } from '@codex-proxy/ui'
 import type { AccountStatus } from './accountIdentity'
-import type { Account } from './api'
+import type { AccountRef } from './api'
 import UiIcon from './UiIcon.vue'
 
-defineProps<{ accounts: Account[] }>()
+defineProps<{ accounts: AccountRef[]; size: number }>()
+const page = defineModel<number>('page', { required: true })
 const status = defineModel<AccountStatus>('status', { required: true })
 const search = defineModel<string>('search', { required: true })
 const masked = defineModel<boolean>('masked', { required: true })
@@ -18,6 +19,11 @@ const filters = [
 <template>
   <div class="section-head credential-head">
     <h2>OpenAI 账号 <span class="account-count">{{ accounts.length }}</span></h2>
+    <nav v-if="accounts.length > size" class="page-switch" aria-label="账号翻页">
+      <button type="button" aria-label="上一页账号" :disabled="page <= 1" @click="page--"><UiIcon name="chevron-right" /></button>
+      <span class="mono" aria-live="polite">{{ page }} / {{ Math.ceil(accounts.length / size) }}</span>
+      <button type="button" aria-label="下一页账号" :disabled="page * size >= accounts.length" @click="page++"><UiIcon name="chevron-right" /></button>
+    </nav>
     <div class="mode-selector account-status" role="group" aria-label="账号状态">
       <button v-for="filter in filters" :key="filter.value" type="button" class="mode-option"
         :aria-pressed="status === filter.value" @click="status = filter.value">{{ filter.label }}</button>

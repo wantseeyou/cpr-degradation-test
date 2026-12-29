@@ -12,13 +12,18 @@ export interface AudioResult {
   input_tokens?: number; output_tokens?: number; reasoning_tokens?: number
   inspection?: boolean; request_id?: string
 }
-export interface Account {
+/** 跨页搜索、筛选和批量选择使用的账号目录，不含任何检测记录。 */
+export interface AccountRef {
   account_id: string; name: string; email: string | null; alias: string; enabled: boolean; plan_type?: string
+  group_ids: string[]; running: boolean; pelican_running: boolean; audio_running: boolean
+}
+/** 当前页的账号，只有所选检测方式具有结果摘要。 */
+export interface Account extends AccountRef {
   next_inspection_at_ms?: number
-  group_ids: string[]; running: boolean; version: number | null
+  version: number | null
   state: { results?: Result[]; tibo_results?: Result[]; verdict?: string; inspection_enabled?: boolean; next_at_ms?: number }
-  pelicans: PelicanResult[]; pelican_running: boolean
-  audios: AudioResult[]; audio_running: boolean
+  pelicans: PelicanResult[]
+  audios: AudioResult[]
 }
 export interface PelicanResult {
   id: string; time: string; model: string; effort: string; variant: string; status: string
@@ -36,7 +41,7 @@ export interface Settings {
   min_wait_minutes: number; max_wait_minutes: number; max_tests_per_account: number
 }
 export interface Snapshot {
-  accounts: Account[]; keys: { id: string; name: string; enabled: boolean }[]
+  accounts: AccountRef[]; keys: { id: string; name: string; enabled: boolean }[]
   settings: Settings; settings_version: number | null; prompt: string; tibo_prompt: string
   pelican_variants: { id: string; label: string; prompt: string }[]
   audio_model?: string; audio_sample_id?: string
@@ -53,10 +58,10 @@ export async function request<T>(path: string, data?: unknown): Promise<T> {
   return value as T
 }
 
-// 只有全部页面读取成功才发布快照，避免续页失败后将部分账号当成「全部」。
-export async function readSnapshot(): Promise<Snapshot> {
+// 目录沿用旧快照的游标协议；只有全部目录页成功才能把筛选结果用作批量目标。
+export async function readSnapshot(path: 'snapshot' | 'directory' = 'snapshot'): Promise<Snapshot> {
   type Page = Pick<Snapshot, 'accounts' | 'settings_version'> & { next_cursor?: string }
-  const { next_cursor, ...snapshot } = await request<Snapshot & Page>('snapshot')
+  const { next_cursor, ...snapshot } = await request<Snapshot & Page>(path)
   if (next_cursor === undefined) return snapshot
 
   const seen = new Set(snapshot.accounts.map(a => a.account_id))
@@ -65,7 +70,7 @@ export async function readSnapshot(): Promise<Snapshot> {
     if (!cursor || cursor !== snapshot.accounts.at(-1)?.account_id) {
       throw new Error('账号分页游标无效，请刷新。')
     }
-    const page: Page = await request<Page>('snapshot-page', { cursor })
+    const page: Page = await request<Page>(path + '-page', { cursor })
     if (page.settings_version !== snapshot.settings_version) {
       throw new Error('读取期间巡检设置已更新，请刷新。')
     }
@@ -80,4 +85,35 @@ export async function readSnapshot(): Promise<Snapshot> {
     cursor = page.next_cursor
   }
   return snapshot
+}
+
+/** 弹窗每次最多请求五条完整日志，不改变每种检测最近 20 条的保留上限。 */
+export const historySize = 5
+
+// 只补读被 1 MiB 上限截断的本页余项，不自动读取用户尚未翻到的账号。
+export async function readAccountPage(ids: string[], mode: InspectionMode, fresh = false) {
+  type Summary = Pick<Account, 'account_id' | 'state' | 'version' | 'audios' | 'pelicans' | 'next_inspection_at_ms'>
+  const rows: Summary[] = []
+  while (rows.length < ids.length) {
+    const { accounts, next_cursor } = await request<{ accounts: Summary[]; next_cursor?: string }>('account-page', {
+      account_ids: ids.slice(rows.length), mode, fresh: fresh && !rows.length,
+    })
+    if (!accounts.length || accounts.some((row, i) => row.account_id !== ids[rows.length + i] || !row.state)) {
+      throw new Error('账号摘要不完整，请刷新。')
+    }
+    rows.push(...accounts)
+    if (next_cursor !== (rows.length < ids.length ? rows.at(-1)?.account_id : undefined)) {
+      throw new Error('账号摘要分页游标无效，请刷新。')
+    }
+  }
+  return rows
+}
+
+// 使用打开弹窗时的稳定记录标识翻页，巡检插入新记录不会改变旧页内容。
+export async function readHistoryPage(account_id: string, mode: InspectionMode, keys: string[]) {
+  const { records } = await request<{ records: (Result | AudioResult | PelicanResult)[] }>('history-page', {
+    account_id, mode, keys,
+  })
+  if (records.length !== keys.length) throw new Error('历史记录不完整，请重试。')
+  return records
 }

@@ -1,11 +1,11 @@
-//! 管理快照按 JSON 字节数分页。历史仍按账号完整返回，不修改宿主保存的任何记录。
+//! 账号目录和旧版完整快照共享宿主游标与管理响应的字节限制。
 use super::*;
 
 // CPR 3.70 的管理响应上限为 1 MiB，按最终编码的正文计费，不按账号数或字符数计算。
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// 增量计算页面大小，避免每加入一个账号就重新序列化整页。
-struct Page {
+pub(super) struct Page {
     /// 首页含全局配置；续页只附带用于核对一致性的设置版本。
     data: Value,
     /// 不含续页游标的已编码字节数，包含空数组括号和记录间的逗号。
@@ -21,7 +21,7 @@ fn encoded_len(value: &Value) -> Result<usize, PluginFault> {
 
 impl Page {
     /// 先扣除固定内容；过大的全局配置无法通过拆分账号解决。
-    fn new(mut data: Value) -> Result<Self, PluginFault> {
+    pub(super) fn new(mut data: Value) -> Result<Self, PluginFault> {
         data["accounts"] = json!([]);
         let bytes = encoded_len(&data)?;
         if bytes > MAX_BODY_BYTES {
@@ -31,7 +31,7 @@ impl Page {
     }
 
     /// 为可能的续页预留最后一个账号 ID；装不下的账号在下一页完整读取。
-    fn push(&mut self, row: Value, more: bool) -> Result<bool, PluginFault> {
+    pub(super) fn push(&mut self, row: Value, more: bool) -> Result<bool, PluginFault> {
         let rows = self.data["accounts"].as_array_mut().unwrap();
         let bytes = self.bytes + usize::from(!rows.is_empty()) + encoded_len(&row)?;
         let reserve = if more {
@@ -51,7 +51,7 @@ impl Page {
     }
 
     /// 游标取实际返回的末项，不用被截断的宿主页尾，否则会跳过整段账号。
-    fn finish(mut self, more: bool) -> Result<Value, PluginFault> {
+    pub(super) fn finish(mut self, more: bool) -> Result<Value, PluginFault> {
         if more {
             let last = self.data["accounts"]
                 .as_array()
@@ -64,17 +64,22 @@ impl Page {
     }
 }
 
-/// 首页沿用原快照结构；后续只读当前宿主页的账号，过滤和批量测试仍使用合并后的完整列表。
+/// 目录只返回筛选、批量勾选所需的身份和运行状态，旧版快照仍按账号完整返回历史。
 pub(super) async fn read(
     host: &HostClient,
     running: &Running,
     alerts: &Alerts,
     cursor: Option<&str>,
+    directory: bool,
 ) -> Result<Value, PluginFault> {
     let (version, s) = get(host, "settings").await?;
     let mut settings = settings(s);
     settings.as_object_mut().unwrap().remove(SCHEDULE);
-    let window = effective_inspection_window(host, &settings).await?;
+    let window = if directory {
+        None
+    } else {
+        Some(effective_inspection_window(host, &settings).await?)
+    };
     let now = now_ms();
     let (mut page, list, next) = if let Some(after) = cursor {
         let (list, next) = account_page(host, Some(after.to_owned())).await?;
@@ -91,26 +96,33 @@ pub(super) async fn read(
             "audio_model": audio::MODEL,
             "audio_sample_id": audio::SAMPLE_ID,
         });
-        (Page::new(data)?, accounts(host).await?, None)
+        let (list, next) = if directory {
+            account_page(host, None).await?
+        } else {
+            (accounts(host).await?, None)
+        };
+        (Page::new(data)?, list, next)
     };
     let count = list.len();
     for (i, mut a) in list.into_iter().enumerate() {
         let id = a["account_id"].as_str().unwrap().to_owned();
-        let (v, state) = get(host, &account_key(&id)).await?;
-        let (_, pl_state) = get(host, &pelican_key(&id)).await?;
-        let (_, audio_state) = get(host, &audio_key(&id)).await?;
-        if let Some(due) = state["next_at_ms"].as_i64() {
-            a["next_inspection_at_ms"] = json!(window.next_allowed(due.max(now)));
+        if let Some(window) = &window {
+            let (v, state) = get(host, &account_key(&id)).await?;
+            let (_, pl_state) = get(host, &pelican_key(&id)).await?;
+            let (_, audio_state) = get(host, &audio_key(&id)).await?;
+            if let Some(due) = state["next_at_ms"].as_i64() {
+                a["next_inspection_at_ms"] = json!(window.next_allowed(due.max(now)));
+            }
+            a["state"] = public_state(state);
+            a["version"] = json!(v);
+            a["pelicans"] = json!(pl_state["results"].as_array().cloned().unwrap_or_default());
+            a["audios"] = json!(
+                audio_state["results"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            );
         }
-        a["state"] = public_state(state);
-        a["version"] = json!(v);
-        a["pelicans"] = json!(pl_state["results"].as_array().cloned().unwrap_or_default());
-        a["audios"] = json!(
-            audio_state["results"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        );
         let active = running.lock().unwrap().get(&id).copied();
         a["running"] = json!(matches!(active, Some(RunKind::Candy | RunKind::Tibo)));
         a["pelican_running"] = json!(active == Some(RunKind::Pelican));
