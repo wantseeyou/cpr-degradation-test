@@ -27,10 +27,11 @@ use std::{
 };
 use time::UtcDateTime;
 
+mod inspection;
+
 const MAX_CONCURRENT_PELICANS: usize = 6;
 const RECONCILE_MAX_RESIDENT: Duration = Duration::from_secs(1200);
 const PELICAN_ACCEPT_MIN_BUDGET: Duration = Duration::from_secs(660);
-const CANDY_TICK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct PelicanJob {
     account_id: String,
@@ -282,7 +283,8 @@ async fn effective_inspection_window(
     Ok(InspectionWindow::from_settings(config).unwrap_or_else(|_| InspectionWindow::always_open()))
 }
 
-fn validate_settings(v: &Value) -> Result<(), PluginFault> {
+/// 校验巡检配置并返回派发参数；同一账号的分钟级复检间隔另行排期。
+fn validate_settings(v: &Value) -> Result<inspection::Pace, PluginFault> {
     text(v, "client_key_id")?;
     let mode = v["inspection_mode"].as_str().unwrap_or("candy");
     if !matches!(mode, "candy" | "tibo" | "pelican" | "audio") {
@@ -306,7 +308,7 @@ fn validate_settings(v: &Value) -> Result<(), PluginFault> {
     {
         return Err(fault("巡检间隔或测试次数无效"));
     }
-    Ok(())
+    inspection::Pace::parse(v)
 }
 
 // Keep the anchor in the same versioned write as the new settings. A non-zero
@@ -318,6 +320,26 @@ static PLAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn interval_changed(old: &Value, new: &Value) -> bool {
     old["min_wait_minutes"] != new["min_wait_minutes"]
         || old["max_wait_minutes"] != new["max_wait_minutes"]
+}
+
+/// 旧管理页不提交新增字段，沿用已保存的值，避免意外重置调度参数。
+fn updated_settings(current: &Value, input: &Value) -> Value {
+    let mut value = settings(input.clone());
+    for field in [
+        "inspection_start",
+        "inspection_end",
+        "inspection_mode",
+        "pelican_variant",
+        "min_wait_minutes",
+        "max_wait_minutes",
+        "inspection_concurrency",
+        "inspection_interval_seconds",
+    ] {
+        if input.get(field).is_none() {
+            value[field] = current[field].clone();
+        }
+    }
+    value
 }
 
 fn in_scope(config: &Value, account: &Value) -> bool {
@@ -528,7 +550,11 @@ async fn route(
         }
         ("POST", "group-names") => crate::groups::names(host, &body).await,
         ("GET", "relay-hours") => crate::hours::manage(host, None).await,
-        ("POST", "relay-hours") => crate::hours::manage(host, Some(body)).await,
+        ("POST", "relay-hours") => {
+            let hours = crate::hours::manage(host, Some(body)).await?;
+            inspection::CHANGED.notify_one();
+            Ok(hours)
+        }
         ("POST", "models") => {
             let p: ModelListResult = callback(
                 host,
@@ -549,20 +575,7 @@ async fn route(
                 return Err(PluginFault::new(ErrorCode::Conflict, "设置已更新，请刷新"));
             }
             let current = settings(saved);
-            let mut value = settings(body["value"].clone());
-            // Older management clients may omit newer optional fields.
-            for field in [
-                "inspection_start",
-                "inspection_end",
-                "inspection_mode",
-                "pelican_variant",
-                "min_wait_minutes",
-                "max_wait_minutes",
-            ] {
-                if body["value"].get(field).is_none() {
-                    value[field] = current[field].clone();
-                }
-            }
+            let mut value = updated_settings(&current, &body["value"]);
             validate_settings(&value)?;
             if !keys(host)
                 .await?
@@ -576,6 +589,9 @@ async fn route(
             let version = apply_plan(host, version, value)
                 .await
                 .map_err(|_| fault("设置已保存，排期未全部写入，后台将自动重试，请刷新"))?;
+            // 提交完成后再唤醒，调小间隔时不必等旧的冷却时间走完。
+            drop(_plan);
+            inspection::CHANGED.notify_one();
             Ok(json!({"version":version}))
         }
         ("POST", "account") => {
@@ -593,6 +609,7 @@ async fn route(
                     .ok_or_else(|| fault("开关值无效"))?
             );
             let v = put_account(host, &account_key(id), version, state).await?;
+            inspection::CHANGED.notify_one();
             Ok(json!({"version":v}))
         }
         ("POST", path @ ("run" | "tibo-run")) => {
@@ -1371,6 +1388,7 @@ async fn save_pelican_result(
     ))
 }
 
+/// 在宿主预算内同时处理手动绘图和自动巡检；退出前回收两类任务及其账号锁。
 pub async fn reconcile(
     host: HostClient,
     cancellation: CallCancellation,
@@ -1380,8 +1398,8 @@ pub async fn reconcile(
 ) -> Result<(), PluginFault> {
     let started = tokio::time::Instant::now();
     let mut pelican_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    let mut candy_task: Option<tokio::task::JoinHandle<Result<(), PluginFault>>> = None;
-    let mut next_candy = started;
+    let mut inspections = inspection::Pool::default();
+    let mut next_inspection = started;
 
     let can_accept_work = |started: tokio::time::Instant, host: &HostClient| -> bool {
         if started.elapsed() >= RECONCILE_MAX_RESIDENT {
@@ -1394,10 +1412,7 @@ pub async fn reconcile(
     loop {
         if cancellation.is_cancelled() {
             pelican_tasks.abort_all();
-            if let Some(task) = candy_task.take() {
-                task.abort();
-                let _ = task.await;
-            }
+            inspections.tasks.shutdown().await;
             while pelican_tasks.join_next().await.is_some() {}
             return Ok(());
         }
@@ -1427,26 +1442,32 @@ pub async fn reconcile(
             }
         }
 
-        if accepting && candy_task.is_none() && tokio::time::Instant::now() >= next_candy {
-            let task_host = host.clone();
-            let task_running = running.clone();
-            let task_alerts = alerts.clone();
-            candy_task = Some(tokio::spawn(async move {
-                reconcile_inspection_once(&task_host, task_running, &task_alerts).await
-            }));
+        if accepting && tokio::time::Instant::now() >= next_inspection {
+            // 发现账号时也响应宿主取消，避免继续派发新的付费请求。
+            next_inspection = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => continue,
+                // 发现阶段包含多次宿主回调。保存信号优先于扫描结果，丢弃旧批次并释放预占的账号。
+                () = inspection::CHANGED.notified() => {
+                    inspections.idle_until = None;
+                    continue;
+                }
+                result = inspections.refill(&host, &running, &alerts) => match result {
+                    Ok(next) => next,
+                    Err(e) => {
+                        eprintln!("自动巡检调度失败：{:?}", e.code);
+                        tokio::time::Instant::now() + inspection::IDLE_POLL
+                    }
+                }
+            };
         }
 
-        if !accepting && pelican_tasks.is_empty() && candy_task.is_none() {
+        if !accepting && pelican_tasks.is_empty() && inspections.tasks.is_empty() {
             return Ok(());
         }
 
         let wait_until = if accepting {
-            let rollover = started + RECONCILE_MAX_RESIDENT;
-            if candy_task.is_some() {
-                rollover
-            } else {
-                next_candy.min(rollover)
-            }
+            next_inspection.min(started + RECONCILE_MAX_RESIDENT)
         } else {
             tokio::time::Instant::now() + Duration::from_secs(60)
         };
@@ -1455,13 +1476,12 @@ pub async fn reconcile(
             biased;
             () = cancellation.cancelled() => {}
             Some(_) = pelican_tasks.join_next(), if !pelican_tasks.is_empty() => {}
-            _ = async {
-                if let Some(task) = candy_task.as_mut() {
-                    let _ = task.await;
-                }
-            }, if candy_task.is_some() => {
-                candy_task = None;
-                next_candy = tokio::time::Instant::now() + CANDY_TICK_INTERVAL;
+            Some(result) = inspections.tasks.join_next(), if !inspections.tasks.is_empty() => {
+                next_inspection = inspections.finished(result);
+            }
+            () = inspection::CHANGED.notified(), if accepting => {
+                inspections.idle_until = None;
+                next_inspection = tokio::time::Instant::now();
             }
             () = queue.notified(), if accepting && pelican_tasks.len() < MAX_CONCURRENT_PELICANS => {}
             () = tokio::time::sleep_until(wait_until) => {}
@@ -1469,157 +1489,106 @@ pub async fn reconcile(
     }
 }
 
-async fn reconcile_inspection_once(
+/// 每个任务只负责一个账号，同一账号内的尝试串行执行，完成后独立安排下次复检。
+async fn inspect_account(
     host: &HostClient,
-    running: Running,
     alerts: &Alerts,
+    config: &Value,
+    account: &Value,
+    previous_due: Option<i64>,
 ) -> Result<(), PluginFault> {
-    let Ok(plan) = PLAN_LOCK.try_lock() else {
-        return Ok(());
-    };
-    let (version, s) = get(host, "settings").await?;
-    let config = settings(s);
-    if config["enabled"] != true {
-        return Ok(());
-    }
-    validate_settings(&config)?;
-    // Recover interrupted writes even during quiet hours. No tests are
-    // launched until the entire plan is committed.
-    if let Some(v) = version {
-        match config[SCHEDULE].as_i64() {
-            None => return repair_legacy(host, v, config).await,
-            Some(0) => {}
-            Some(_) => return apply_plan(host, v, config).await.map(|_| ()),
-        }
-    }
-    drop(plan);
-    if !effective_inspection_window(host, &config)
-        .await?
-        .is_open(now_ms())
-    {
-        return Ok(());
-    }
+    let id = text(account, "account_id")?;
     let mode = config["inspection_mode"].as_str().unwrap_or("candy");
-    for a in accounts(host).await? {
-        if !in_scope(&config, &a) {
-            continue;
+    match mode {
+        "audio" => {
+            let run_id = format!("inspection.audio.{}", now_ms());
+            let (summary, verdict) = execute_audio(
+                host,
+                id,
+                config["client_key_id"].as_str().unwrap_or(""),
+                &run_id,
+                true,
+            )
+            .await;
+            save_live(host, alerts, id, &summary, verdict, Check::Audio).await?;
         }
-        let id = a["account_id"].as_str().unwrap();
-        let (_, saved) = get(host, &account_key(id)).await?;
-        if saved["inspection_enabled"] == false
-            || saved["next_at_ms"].as_i64().unwrap_or(0) > now_ms()
-        {
-            continue;
+        "pelican" => {
+            let variant_id = config["pelican_variant"].as_str().unwrap_or("original");
+            let variant =
+                pelican::find_variant(variant_id).unwrap_or(&pelican::PELICAN_VARIANTS[0]);
+            let run_id = format!("inspection.pelican.{}", now_ms());
+            let (mut summary, html) = execute_pelican(
+                host,
+                id,
+                config["client_key_id"].as_str().unwrap_or(""),
+                config["model"].as_str().unwrap_or(""),
+                config["effort"].as_str().unwrap_or("low"),
+                variant,
+                &run_id,
+            )
+            .await;
+            summary["inspection"] = json!(true);
+            save_pelican_result(host, id, summary, html).await?;
         }
-        if get(host, "settings").await?.0 != version
-            || !effective_inspection_window(host, &config)
-                .await?
-                .is_open(now_ms())
-        {
-            return Ok(());
-        }
-        let kind = match mode {
-            "tibo" => RunKind::Tibo,
-            "pelican" => RunKind::Pelican,
-            "audio" => RunKind::Audio,
-            _ => RunKind::Candy,
-        };
-        let Ok(_guard) = acquire(running.clone(), id, kind) else {
-            continue;
-        };
-        match mode {
-            "audio" => {
-                let run_id = format!("inspection.audio.{}", now_ms());
-                let (summary, verdict) = execute_audio(
+        _ => {
+            let max = config["max_tests_per_account"].as_u64().unwrap_or(3);
+            let mut verdict = None;
+            let mut all_wrong = true;
+            for n in 0..max {
+                let (_, current) = get(host, "settings").await?;
+                let current = settings(current);
+                if current[SCHEDULE].as_i64() != Some(0)
+                    || current["inspection_mode"] != config["inspection_mode"]
+                    || !in_scope(&current, account)
+                    || interval_changed(config, &current)
+                    || !effective_inspection_window(host, &current)
+                        .await?
+                        .is_open(now_ms())
+                {
+                    return Ok(());
+                }
+                let r = execute(
                     host,
                     id,
-                    config["client_key_id"].as_str().unwrap_or(""),
-                    &run_id,
+                    config,
+                    &format!("inspection.{}.{}", now_ms(), n),
                     true,
                 )
                 .await;
-                save_live(host, alerts, id, &summary, verdict, Check::Audio).await?;
-            }
-            "pelican" => {
-                let variant_id = config["pelican_variant"].as_str().unwrap_or("original");
-                let variant =
-                    pelican::find_variant(variant_id).unwrap_or(&pelican::PELICAN_VARIANTS[0]);
-                let run_id = format!("inspection.pelican.{}", now_ms());
-                let (mut summary, html) = execute_pelican(
+                let pass = r["status"] == "completed" && r["ok"] == true;
+                let graded = r["status"] == "completed";
+                if pass {
+                    verdict = Some("normal");
+                } else if graded && n + 1 == max {
+                    verdict = Some("degraded");
+                }
+                all_wrong &= is_wrong(&r);
+                save_live(
                     host,
+                    alerts,
                     id,
-                    config["client_key_id"].as_str().unwrap_or(""),
-                    config["model"].as_str().unwrap_or(""),
-                    config["effort"].as_str().unwrap_or("low"),
-                    variant,
-                    &run_id,
+                    &r,
+                    verdict,
+                    Check::Inspection {
+                        runs: max,
+                        all_wrong,
+                    },
                 )
-                .await;
-                summary["inspection"] = json!(true);
-                save_pelican_result(host, id, summary, html).await?;
-            }
-            _ => {
-                let max = config["max_tests_per_account"].as_u64().unwrap_or(3);
-                let mut verdict = None;
-                let mut all_wrong = true;
-                for n in 0..max {
-                    let (_, current) = get(host, "settings").await?;
-                    let current = settings(current);
-                    if current["enabled"] != true
-                        || current[SCHEDULE].as_i64() != Some(0)
-                        || current["inspection_mode"] != config["inspection_mode"]
-                        || interval_changed(&config, &current)
-                        || !effective_inspection_window(host, &current)
-                            .await?
-                            .is_open(now_ms())
-                    {
-                        return Ok(());
-                    }
-                    let r = execute(
-                        host,
-                        id,
-                        &config,
-                        &format!("inspection.{}.{}", now_ms(), n),
-                        true,
-                    )
-                    .await;
-                    let pass = r["status"] == "completed" && r["ok"] == true;
-                    let graded = r["status"] == "completed";
-                    if pass {
-                        verdict = Some("normal");
-                    } else if graded && n + 1 == max {
-                        verdict = Some("degraded");
-                    }
-                    all_wrong &= is_wrong(&r);
-                    save_live(
-                        host,
-                        alerts,
-                        id,
-                        &r,
-                        verdict,
-                        Check::Inspection {
-                            runs: max,
-                            all_wrong,
-                        },
-                    )
-                    .await?;
-                    if pass || !graded {
-                        break;
-                    }
+                .await?;
+                if pass || !graded {
+                    break;
                 }
             }
         }
-        write_deadline(
-            host,
-            &config,
-            &a,
-            now_ms(),
-            ScheduleWrite::Completed(saved["next_at_ms"].as_i64()),
-        )
-        .await?;
-        break;
     }
-    Ok(())
+    write_deadline(
+        host,
+        config,
+        account,
+        now_ms(),
+        ScheduleWrite::Completed(previous_due),
+    )
+    .await
 }
 
 #[cfg(test)]

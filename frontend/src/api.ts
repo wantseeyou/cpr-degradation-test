@@ -29,6 +29,10 @@ export interface Settings {
   enabled: boolean; inspection_mode: InspectionMode; pelican_variant: string
   client_key_id: string; group_id: string; model: string; effort: string
   inspection_start: string; inspection_end: string
+  /** 自动巡检可同时检测的不同账号数。 */
+  inspection_concurrency: number
+  /** 每路完成一个账号后，到接取下一账号的等待秒数。 */
+  inspection_interval_seconds: number
   min_wait_minutes: number; max_wait_minutes: number; max_tests_per_account: number
 }
 export interface Snapshot {

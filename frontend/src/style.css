@@ -545,6 +545,8 @@ header h1>.icon { width:24px; height:24px; color:var(--accent-ink); }
 .inspection-normal { --tag-ink:var(--success-ink); --tag-soft:var(--success-soft); }
 .history-title { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
 .settings-note { margin:0; color:var(--muted); font-size:13px; line-height:1.7; }
+#inspection-pace { margin-top:-10px; }
+#inspection-pace.invalid { color:var(--danger-ink); }
 .global-flash { display:flex; align-items:center; gap:10px; }
 .global-flash>.icon { flex-shrink:0; }
 .global-flash.success { color:var(--success-ink); background:var(--success-soft); border-color:var(--success); }

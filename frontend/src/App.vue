@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
 import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict, type Outcome } from './runFeedback'
 import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions } from './accountIdentity'
+import { inspectionPace } from './inspection'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
 import { ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
@@ -43,7 +44,8 @@ const textPage = computed(() => textPages[textMode.value])
 const busy = ref<string[]>([])
 const batch = ref(false)
 const stopBatch = ref(false)
-const draft = reactive<Settings>({ enabled:false, inspection_mode:'candy', pelican_variant:'original', client_key_id:'', group_id:'', model:'gpt-6.1-sol',effort:'low',min_wait_minutes:30,max_wait_minutes:30,max_tests_per_account:3,inspection_start:'07:00',inspection_end:'01:00' })
+const draft = reactive<Settings>({ enabled:false, inspection_mode:'candy', pelican_variant:'original', client_key_id:'', group_id:'', model:'gpt-6.1-sol',effort:'low',min_wait_minutes:30,max_wait_minutes:30,inspection_concurrency:1,inspection_interval_seconds:30,max_tests_per_account:3,inspection_start:'07:00',inspection_end:'01:00' })
+const pace = computed(() => inspectionPace(draft))
 const draftRevision = ref<number|null>(null)
 const inspectionModeOptions: { value: InspectionMode; label: string }[] = [
   { value: 'candy', label: '糖果题' },
@@ -155,7 +157,7 @@ function reload() {
   if (tab.value === 'settings') relay.value?.refresh()
 }
 async function save() {
-  if (!snapshot.value) return
+  if (!snapshot.value || !pace.value.valid) return
   saving.value = true
   error.value = notice.value = ''
   try {
@@ -659,7 +661,11 @@ onUpdated(() => {
               </p>
             </div>
             <p class="settings-note settings-span">自动巡检遵循上方的时段设置；手动测试不受巡检时段限制。</p>
-            <label class="field"><span>最短等待（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required aria-label="最短等待分钟" /></label><label class="field"><span>最长等待（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required aria-label="最长等待分钟" /></label>
+            <label class="field"><span>巡检并发数</span><input v-model.number="draft.inspection_concurrency" type="number" min="1" max="10" required aria-describedby="inspection-pace" /></label>
+            <label class="field"><span>换号间隔（秒）</span><input v-model.number="draft.inspection_interval_seconds" type="number" min="0" max="3600" required aria-describedby="inspection-pace" /></label>
+            <p id="inspection-pace" class="settings-note settings-span" :class="{ invalid: !pace.valid }" aria-live="polite">{{ pace.text }}</p>
+            <label class="field"><span>同一账号最短复检间隔（分钟）</span><input v-model.number="draft.min_wait_minutes" type="number" min="1" max="10080" required /></label>
+            <label class="field"><span>同一账号最长复检间隔（分钟）</span><input v-model.number="draft.max_wait_minutes" type="number" :min="draft.min_wait_minutes" max="10080" required /></label>
             <label v-if="draft.inspection_mode === 'candy' || draft.inspection_mode === 'tibo'" class="field"><span>每账户最多测试次数</span><input v-model.number="draft.max_tests_per_account" type="number" min="1" max="10" required aria-label="每账户最多测试次数" /></label>
             <label v-else-if="draft.inspection_mode === 'pelican'" class="field"><span>绘图题目</span><span class="native-select"><select v-model="draft.pelican_variant" aria-label="巡检绘图题目"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
             <label v-else class="field"><span>每账户请求次数</span><input value="固定 1 次（不重试）" readonly aria-label="音频快检次数" /></label>
@@ -676,7 +682,7 @@ onUpdated(() => {
               <p class="settings-note settings-span">每个账号使用账号管理中绑定的代理。停用账号不参与测试，账号启停在账号管理中调整。</p>
             </template>
           </div></section>
-          <div class="settings-save"><span role="status" class="meta">{{ saving ? '正在保存…' : '' }}</span><button class="btn" type="submit" :disabled="saving || !draft.client_key_id || (draft.inspection_mode !== 'audio' && !draft.model.trim())"><UiIcon :name="saving ? 'loader' : 'save'" :class="{spin:saving}" />保存巡检设置</button></div>
+          <div class="settings-save"><span role="status" class="meta">{{ saving ? '正在保存…' : '' }}</span><button class="btn" type="submit" :disabled="saving || !pace.valid || !draft.client_key_id || (draft.inspection_mode !== 'audio' && !draft.model.trim())"><UiIcon :name="saving ? 'loader' : 'save'" :class="{spin:saving}" />保存巡检设置</button></div>
         </form>
       </section>
       <ZPopover :model-value="!!tip" :reference-element="tip?.anchor" role="tooltip" placement="top"

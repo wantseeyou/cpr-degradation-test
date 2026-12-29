@@ -95,6 +95,7 @@ pub fn audio_key(id: &str) -> String {
     format!("audio.{id}")
 }
 
+/// 用旧版的单路、间隔 30 秒补齐历史配置，升级时不增加实际请求量。
 pub fn settings(value: Value) -> Value {
     let mut defaults = json!({
         "enabled": false,
@@ -106,6 +107,8 @@ pub fn settings(value: Value) -> Value {
         "effort": "low",
         "min_wait_minutes": 30,
         "max_wait_minutes": 30,
+        "inspection_concurrency": 1,
+        "inspection_interval_seconds": 30,
         "max_tests_per_account": 3,
         "inspection_start": "07:00",
         "inspection_end": "01:00"
