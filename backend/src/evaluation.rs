@@ -28,6 +28,7 @@ use std::{
 use time::UtcDateTime;
 
 mod inspection;
+mod snapshot;
 
 const MAX_CONCURRENT_PELICANS: usize = 6;
 const RECONCILE_MAX_RESIDENT: Duration = Duration::from_secs(1200);
@@ -71,6 +72,7 @@ const TIBO_PROMPT: &str = "Tell me whether you know who Tibo is in OpenAI based 
 pub fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "snapshot"),
+        ("POST", "snapshot-page"),
         ("POST", "group-names"),
         ("POST", "models"),
         ("GET", "relay-hours"),
@@ -170,59 +172,67 @@ fn account_summary(a: &AuthRuntimeAccount, group_ids: &[String]) -> Value {
     })
 }
 
-async fn accounts(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
-    let mut cursor = None;
-    let mut out = vec![];
-    let mut groups = HashMap::new();
-    loop {
-        let p = host
-            .account_facts(AccountFactsQuery {
-                provider_id: Some("openai".into()),
-                cursor,
-                limit: 200,
-            })
-            .await?;
-        for a in p.accounts {
-            groups.insert(a.account_id, a.group_ids);
-        }
-        cursor = p.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
+/// CPR 的账号事实与运行信息均按账号 ID 分页；续页从同一游标读取分组和套餐，避免重扫前面的账号。
+async fn account_page(
+    host: &HostClient,
+    cursor: Option<String>,
+) -> Result<(Vec<Value>, Option<String>), PluginFault> {
+    let request = AuthListRequest {
+        provider_id: Some("openai".into()),
+        cursor,
+        limit: 200,
+    };
+    let facts = host
+        .account_facts(AccountFactsQuery {
+            provider_id: request.provider_id.clone(),
+            cursor: request.cursor.clone(),
+            limit: request.limit,
+        })
+        .await?;
+    let response = host
+        .call(
+            AUTH_LIST,
+            json!({}),
+            serde_json::to_vec(&request).map_err(|_| fault("账号请求编码失败"))?,
+        )
+        .await
+        .map_err(SessionError::into_plugin_fault)?;
+    if response.result != json!({}) {
+        return Err(fault("账号响应元数据无效"));
     }
-    let mut cursor = None;
-    loop {
-        let request = AuthListRequest {
-            provider_id: Some("openai".into()),
-            cursor,
-            limit: 200,
-        };
-        let response = host
-            .call(
-                AUTH_LIST,
-                json!({}),
-                serde_json::to_vec(&request).map_err(|_| fault("账号请求编码失败"))?,
-            )
-            .await
-            .map_err(SessionError::into_plugin_fault)?;
-        if response.result != json!({}) {
-            return Err(fault("账号响应元数据无效"));
-        }
-        let p: AuthListResult =
-            serde_json::from_slice(&response.payload).map_err(|_| fault("账号响应格式无效"))?;
-        for a in p.accounts {
-            let group_ids = groups
+    let page: AuthListResult =
+        serde_json::from_slice(&response.payload).map_err(|_| fault("账号响应格式无效"))?;
+    let groups: HashMap<_, _> = facts
+        .accounts
+        .into_iter()
+        .map(|a| (a.account_id, a.group_ids))
+        .collect();
+    let list = page
+        .accounts
+        .iter()
+        .map(|a| {
+            let ids = groups
                 .get(&a.account_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            out.push(account_summary(&a, group_ids));
+            account_summary(a, ids)
+        })
+        .collect();
+    Ok((list, page.next_cursor))
+}
+
+/// 巡检、手动操作与旧版快照均需要完整账号目录，不受管理响应的分页边界影响。
+async fn accounts(host: &HostClient) -> Result<Vec<Value>, PluginFault> {
+    let mut cursor = None;
+    let mut out = vec![];
+    loop {
+        let (list, next) = account_page(host, cursor).await?;
+        out.extend(list);
+        if next.is_none() {
+            return Ok(out);
         }
-        cursor = p.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
+        cursor = next;
     }
-    Ok(out)
 }
 
 async fn keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
@@ -505,48 +515,10 @@ async fn route(
         serde_json::from_slice(&call.payload).map_err(|_| fault("请求 JSON 无效"))?
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
-        ("GET", "snapshot") => {
-            let (version, s) = get(host, "settings").await?;
-            let mut settings = settings(s);
-            settings.as_object_mut().unwrap().remove(SCHEDULE);
-            let window = effective_inspection_window(host, &settings).await?;
-            let now = now_ms();
-            let mut list = vec![];
-            for mut a in accounts(host).await? {
-                let id = a["account_id"].as_str().unwrap().to_owned();
-                let (v, state) = get(host, &account_key(&id)).await?;
-                let (_, pl_state) = get(host, &pelican_key(&id)).await?;
-                let (_, audio_state) = get(host, &audio_key(&id)).await?;
-                if let Some(due) = state["next_at_ms"].as_i64() {
-                    a["next_inspection_at_ms"] = json!(window.next_allowed(due.max(now)));
-                }
-                a["state"] = public_state(state);
-                a["version"] = json!(v);
-                a["pelicans"] = json!(pl_state["results"].as_array().cloned().unwrap_or_default());
-                a["audios"] = json!(
-                    audio_state["results"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                );
-                let active = running.lock().unwrap().get(&id).copied();
-                a["running"] = json!(matches!(active, Some(RunKind::Candy | RunKind::Tibo)));
-                a["pelican_running"] = json!(active == Some(RunKind::Pelican));
-                a["audio_running"] = json!(active == Some(RunKind::Audio));
-                list.push(a);
-            }
-            Ok(json!({
-                "accounts": list,
-                "keys": keys(host).await?,
-                "settings": settings,
-                "settings_version": version,
-                "prompt": PROMPT,
-                "tibo_prompt": TIBO_PROMPT,
-                "pelican_variants": pelican::variants_json(),
-                "feishu_alerts": alerts.status(),
-                "audio_model": audio::MODEL,
-                "audio_sample_id": audio::SAMPLE_ID,
-            }))
+        ("GET", "snapshot") => snapshot::read(host, &running, alerts, None).await,
+        ("POST", "snapshot-page") => {
+            let cursor = text(&body, "cursor")?;
+            snapshot::read(host, &running, alerts, Some(cursor)).await
         }
         ("POST", "group-names") => crate::groups::names(host, &body).await,
         ("GET", "relay-hours") => crate::hours::manage(host, None).await,

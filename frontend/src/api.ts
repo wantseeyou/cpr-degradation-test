@@ -52,3 +52,32 @@ export async function request<T>(path: string, data?: unknown): Promise<T> {
   if (reply.status < 200 || reply.status >= 300) throw new Error(value?.error?.message || `加载失败（${reply.status}）`)
   return value as T
 }
+
+// 只有全部页面读取成功才发布快照，避免续页失败后将部分账号当成「全部」。
+export async function readSnapshot(): Promise<Snapshot> {
+  type Page = Pick<Snapshot, 'accounts' | 'settings_version'> & { next_cursor?: string }
+  const { next_cursor, ...snapshot } = await request<Snapshot & Page>('snapshot')
+  if (next_cursor === undefined) return snapshot
+
+  const seen = new Set(snapshot.accounts.map(a => a.account_id))
+  let cursor: string | undefined = next_cursor
+  while (cursor !== undefined) {
+    if (!cursor || cursor !== snapshot.accounts.at(-1)?.account_id) {
+      throw new Error('账号分页游标无效，请刷新。')
+    }
+    const page: Page = await request<Page>('snapshot-page', { cursor })
+    if (page.settings_version !== snapshot.settings_version) {
+      throw new Error('读取期间巡检设置已更新，请刷新。')
+    }
+    if (!page.accounts.length && page.next_cursor !== undefined) {
+      throw new Error('账号分页没有进展，请刷新。')
+    }
+    for (const account of page.accounts) {
+      if (seen.has(account.account_id)) throw new Error('账号分页重复，请刷新。')
+      seen.add(account.account_id)
+      snapshot.accounts.push(account)
+    }
+    cursor = page.next_cursor
+  }
+  return snapshot
+}

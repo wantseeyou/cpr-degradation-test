@@ -12,7 +12,7 @@ import { ZButton, ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
 import UiIcon from './UiIcon.vue'
 import PelicanPreview from './PelicanPreview.vue'
 import { zhHans } from '@codex-proxy/ui/locale'
-import { request, type Account, type AudioResult, type InspectionMode, type PelicanResult, type Result, type Settings, type Snapshot, type TextMode } from './api'
+import { readSnapshot, request, type Account, type AudioResult, type InspectionMode, type PelicanResult, type Result, type Settings, type Snapshot, type TextMode } from './api'
 
 const snapshot = ref<Snapshot>()
 const tab = ref('')
@@ -129,7 +129,7 @@ async function fetchSnapshot(initial: boolean) {
   loading.value=true
   try {
     const startedVersion = snapshot.value?.settings_version
-    const next=await request<Snapshot>('snapshot')
+    const next = await readSnapshot()
     const previous = snapshot.value
     const policy = snapshotPolicy(previous, startedVersion, draft)
     if (policy === 'discard') return previous

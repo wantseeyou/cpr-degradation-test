@@ -50,6 +50,8 @@
 
 本分支请使用[从源码安装](#从源码安装)生成的安装包。上游预编译包不包含本分支的修改。
 
+**从 v1.5.0 升级**：如果读取账号和历史时提示「插件管理响应状态、内容类型或正文无效」，可能是历史数据超过 CPR 单次响应的 1 MiB 上限。用 v1.5.1 更新原插件实例后，关闭并重新打开管理页，无需清空历史。新版自动分批读取，全部成功后才更新列表；某一批失败时保留上一次完整列表，可点击右上角刷新。
+
 适用基线：CPR v3.70.0 / RPC v9，Linux GNU。在 CPR 所在机器运行 `uname -m` 查看架构：Intel / AMD 64 位选 `x86_64`，ARM64 选 `aarch64`。默认下载以 `community.degradation-test-` 开头的普通包；需要控制 API 才选 `api-hours-` 增强包，详见[内置服务时段](#内置服务时段)。两种包只安装一种。
 
 下载对应的 `.tar.gz` 和同名 `.sha256` 到同一空目录，执行 `sha256sum -c *.tar.gz.sha256`。核对通过后，直接将 **插件压缩包** 导入 CPR 插件管理，确认权限并启用。不要解压，也不要选 GitHub 自动生成的 Source code。
@@ -58,12 +60,12 @@
 
 | 项目 | 要求 |
 | :--- | :--- |
-| 插件 | `community.degradation-test` · **v1.5.0**，不自动继承其他发布者的实例或历史 |
+| 插件 | `community.degradation-test` · **v1.5.1**，不自动继承其他发布者的实例或历史 |
 | 宿主 | Codex Proxy RS `>=3.70.0, <4.0.0`，见 [plugin.json](plugin.json) |
 | 构建环境 | 以下以 Linux 本机构建为例：Rust 1.99.1+、Node.js 24、pnpm 11、[cpr-plugin CLI](https://github.com/zyycn/codex-proxy-rs/tree/v3.70.0/backend/apps/plugin-cli) |
 
 > [!IMPORTANT]
-> v1.5.0 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
+> v1.5.1 使用 CPR v3.70.0 的 SDK 和 RPC v9。请使用同版 `cpr-plugin` 打包；旧版 CLI 生成的协议声明与新版二进制不匹配。仍在使用 CPR v3.69.0 的用户请保留插件 v1.1.9。
 
 **1. 获取源码并构建前端。** 管理页依赖宿主提供的 `window.codexProxyPlugin`，不能作为独立网站使用。
 
