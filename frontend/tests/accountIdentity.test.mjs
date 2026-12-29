@@ -1,9 +1,29 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions } from '../src/accountIdentity.ts'
+import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions, inGroup, inspectionExclusion } from '../src/accountIdentity.ts'
 
 const a = { account_id: 'acc-a', name: '运营一组', email: 'Alpha@example.com', alias: '#0123abcdef' }
 const b = { account_id: 'acc-b', name: '备用', email: null, alias: '#fedcba9876' }
+
+test('交叉绑定不互斥；列表切换分组不改变已保存的巡检范围', () => {
+  const shared = { ...a, enabled: true, group_ids: ['a', 'b'], state: {} }
+  const single = { ...b, enabled: true, group_ids: ['b'], state: {} }
+  const saved = { enabled: true, group_id: 'a' }
+  assert.deepEqual([shared, single].filter(row => inGroup(row, 'a')), [shared])
+  assert.deepEqual([shared, single].filter(row => inGroup(row, 'b')), [shared, single])
+  assert.equal(inspectionExclusion(shared, saved), '')
+  assert.equal(inspectionExclusion(single, saved), '不在巡检组')
+  assert.equal(inspectionExclusion({ ...single, group_ids: [] }, { ...saved, group_id: '' }), '')
+})
+
+test('停用、关闭全局或单账号巡检后不再显示遗留排期', () => {
+  const settings = { enabled: true, group_id: '' }
+  const row = { enabled: true, group_ids: [], state: {}, next_inspection_at_ms: 1893456000000 }
+  assert.equal(inspectionExclusion({ ...row, enabled: false }, settings), '账号已停用')
+  assert.equal(inspectionExclusion(row, { ...settings, enabled: false }), '巡检未开启')
+  assert.equal(inspectionExclusion({ ...row, state: { inspection_enabled: false } }, settings), '未参与巡检')
+  assert.equal(inspectionExclusion(row, settings), '')
+})
 
 test('分组按 ID 去重，显示真实名称，已选巡检分组也不写死为 OpenAI', () => {
   const ids = accountGroupIds([{ group_ids: ['grp_a', 'grp_b'] }, { group_ids: ['grp_b'] }], 'grp_b')

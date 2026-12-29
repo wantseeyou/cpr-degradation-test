@@ -1,8 +1,20 @@
-import type { Account, Result, TextMode } from './api'
+import type { Account, AudioResult, InspectionMode, PelicanResult, Result, TextMode } from './api'
 
 // 糖果与 Tibo 分开取历史，旧账号首次进入 Tibo 时没有对应记录。
 export function textRecords(state: Account['state'], mode: TextMode): Result[] {
   return (mode === 'tibo' ? state.tibo_results : state.results) ?? []
+}
+
+// 以记录本身而非列表下标定位，新增一条检测后仍能找到原先点选的回答。
+export function historyKey(record: Result | AudioResult | PelicanResult) {
+  return 'id' in record ? record.id : record.run_id + '.' + record.time
+}
+
+// 查看记录不要求账号仍在启用；倒序只作用于弹窗，列表仍按时间正序展示。
+export function historyEntries(account: Account, mode: InspectionMode) {
+  const records = mode === 'pelican' ? account.pelicans
+    : mode === 'audio' ? account.audios : textRecords(account.state, mode)
+  return (records ?? []).map(record => ({ key: historyKey(record), record })).reverse()
 }
 
 // 只统计当前模型和推理强度下有明确结论的回答。

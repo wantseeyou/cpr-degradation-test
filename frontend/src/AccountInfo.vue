@@ -4,18 +4,16 @@ import UiIcon from './UiIcon.vue'
 
 defineProps<{
   account: Account
-  expanded: boolean
-  historyId: string
   last: string
   next: string
 }>()
-defineEmits<{ toggle: [] }>()
+defineEmits<{ history: [] }>()
 </script>
 
 <template>
   <div class="credential">
-    <button class="toggle" type="button" :aria-expanded="expanded" :aria-controls="historyId" @click.stop="$emit('toggle')">
-      <UiIcon name="chevron-right" class="chev" />
+    <button class="history-trigger" type="button" aria-haspopup="dialog" :aria-label="'查看 ' + account.name + ' 的历史记录'" @click.stop="$emit('history')">
+      <UiIcon name="history" />
       <span class="name" :title="account.name">{{ account.name }}</span>
     </button>
     <span v-if="account.email" class="account-email" :title="account.email">{{ account.email }}</span>

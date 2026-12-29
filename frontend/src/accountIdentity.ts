@@ -1,4 +1,18 @@
-import type { Account, Snapshot } from './api'
+import type { Account, Settings, Snapshot } from './api'
+
+// 账号可同时属于多个组；空分组表示全部 OpenAI 账号，包含未绑定分组的账号。
+export function inGroup(account: Account, groupId: string) {
+  return !groupId || account.group_ids.includes(groupId)
+}
+
+// 宿主会保留上次排期；只有仍在已保存巡检范围内的账号才能把它当作下次巡检时间。
+export function inspectionExclusion(account: Account, settings: Settings) {
+  if (!account.enabled) return '账号已停用'
+  if (!settings.enabled) return '巡检未开启'
+  if (!inGroup(account, settings.group_id)) return '不在巡检组'
+  if (account.state.inspection_enabled === false) return '未参与巡检'
+  return ''
+}
 
 // 保留当前筛选和实际巡检的分组，即使暂时没有成员，也能分别显示两者的名称。
 export function accountGroupIds(accounts: Account[], selected: string, saved?: string) {

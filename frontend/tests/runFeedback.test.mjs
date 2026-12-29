@@ -1,7 +1,27 @@
 // Run with Node 24: node --test frontend/tests/runFeedback.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict } from '../src/runFeedback.ts'
+import { batchSummary, candyOutcome, historyEntries, historyKey, newRunId, recordOutcome, textRecords, textScore, textVerdict } from '../src/runFeedback.ts'
+
+test('停用账号可按模式查看历史，弹窗最新优先且不改变列表的记录顺序', () => {
+  const old = { run_id: 'one', time: '2026-12-29T02:00:00Z', answer: '21' }
+  const recent = { ...old, time: '2026-12-29T03:00:00Z', answer: '12' }
+  const tibo = { ...old, answer: 'True' }
+  const audio = { ...old, audio_result: 'accepted' }
+  const drawing = { id: 'drawing' }
+  const account = { enabled: false, state: { results: [old, recent], tibo_results: [tibo] }, audios: [audio], pelicans: [drawing] }
+  const rows = historyEntries(account, 'candy')
+  assert.deepEqual(rows.map(item => item.record), [recent, old])
+  assert.deepEqual(account.state.results, [old, recent])
+  assert.equal(rows[1].key, historyKey(old))
+  assert.notEqual(rows[0].key, rows[1].key)
+  for (const [mode, record] of [['tibo', tibo], ['audio', audio], ['pelican', drawing]]) {
+    assert.deepEqual(historyEntries(account, mode).map(item => item.record), [record])
+  }
+  for (const mode of ['candy', 'tibo', 'audio', 'pelican']) {
+    assert.deepEqual(historyEntries({ state: {} }, mode), [])
+  }
+})
 
 test('Tibo 与糖果分开统计，超时、非布尔回答和其他模型不计入正常率', () => {
   const pass = { run_id: 'r.0', model: 'model-a', effort: 'low', status: 'completed', ok: true }

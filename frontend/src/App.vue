@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef, watch } from 'vue'
-import { batchSummary, candyOutcome, newRunId, recordOutcome, textRecords, textScore, textVerdict, type Outcome } from './runFeedback'
-import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions } from './accountIdentity'
+import { batchSummary, candyOutcome, historyEntries, historyKey, newRunId, recordOutcome, textRecords, textScore, textVerdict, type Outcome } from './runFeedback'
+import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions, inGroup, inspectionExclusion } from './accountIdentity'
 import { inspectionPace } from './inspection'
 import AccountInfo from './AccountInfo.vue'
+import HistoryDialog from './HistoryDialog.vue'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
 import { ZButton, ZConfigProvider, ZMarkdown, ZPopover } from '@codex-proxy/ui'
@@ -38,8 +39,8 @@ const modelErrors = reactive<Record<string, string>>({})
 const textMode = computed<TextMode>(() => tab.value === 'tibo' ? 'tibo' : 'candy')
 // 两页共享模型和筛选条件，但不能把另一道题的勾选范围带入批量测试。
 const textPages = reactive({
-  candy: { selected: [] as string[], expanded: [] as string[] },
-  tibo: { selected: [] as string[], expanded: [] as string[] },
+  candy: { selected: [] as string[] },
+  tibo: { selected: [] as string[] },
 })
 const textPage = computed(() => textPages[textMode.value])
 const busy = ref<string[]>([])
@@ -58,7 +59,7 @@ const inspectionModeLabel = (mode?: string) => inspectionModeOptions.find(o => o
 const keyOptions = computed(() => clientKeyOptions(snapshot.value?.keys || [], masked.value))
 const effortOptions = ['none','minimal','low','medium','high','xhigh','max'].map(value => ({value,label:value}))
 const accounts = computed(() => {
-  const group = (snapshot.value?.accounts || []).filter(a => !draft.group_id || a.group_ids.includes(draft.group_id))
+  const group = (snapshot.value?.accounts || []).filter(a => inGroup(a, draft.group_id))
   return accountRows(group, search.value, masked.value)
 })
 const groupIds = computed(() => accountGroupIds(snapshot.value?.accounts || [], draft.group_id, snapshot.value?.settings.group_id))
@@ -97,8 +98,12 @@ function time(value?:string|number) {
   const ms = value == null ? NaN : new Date(value).getTime()
   return Number.isFinite(ms) ? beijingTime.format(ms) : '—'
 }
-function nextInspectionTime(value?: number) {
-  return value != null && value > 0 ? time(value) : '—'
+// 页面筛选不会改变已生效的巡检范围；已退出范围的账号只显示原因，不展示旧时间。
+function nextInspectionTime(account: Account) {
+  if (!snapshot.value) return '—'
+  const reason = inspectionExclusion(account, snapshot.value.settings)
+  const due = account.next_inspection_at_ms
+  return reason || (due != null && due > 0 ? time(due) : '—')
 }
 const toggle = (ids:string[],id:string) => ids.includes(id)?ids.filter(v=>v!==id):[...ids,id]
 
@@ -233,13 +238,32 @@ function hideTip(event: Event) {
   if (tip.value?.anchor === event.currentTarget) tip.value = null
 }
 
+// 只保存账号标识；轮询后从当前已脱敏的列表重新取值，避免保留旧身份或旧记录。
+const historyRequest = ref<{ accountId: string; selected?: string }>()
+const historyAccount = computed(() => {
+  const request = historyRequest.value
+  return request && accounts.value.find(a => a.account_id === request.accountId)
+})
+const historyMode = computed<InspectionMode>(() => tab.value === 'audio' || tab.value === 'pelican' ? tab.value : textMode.value)
+const historyRows = computed(() => historyAccount.value ? historyEntries(historyAccount.value, historyMode.value) : [])
+watch(historyAccount, account => {
+  // 账号从快照消失后即关闭，不能在它重新出现时自动弹出。
+  if (!account) historyRequest.value = undefined
+})
+
+// 账号入口默认看最新记录；从最近二十次的标记进入时，直接展开所点的那一次。
+function openHistory(account: Account, record?: Result | AudioResult) {
+  tip.value = null
+  const selected = record && historyKey(record)
+  answerExpanded.value = selected ? [selected] : []
+  historyRequest.value = { accountId: account.account_id, selected }
+}
+
 const auSelected = ref<string[]>([])
-const auExpanded = ref<string[]>([])
 const auBatch = ref(false)
 const auStop = ref(false)
 const audioModel = computed(() => snapshot.value?.audio_model || 'gpt-6.3-astra')
 const lastAudio = (a: Account) => a.audios?.at(-1)
-const audioHistory = (a: Account) => [...(a.audios || [])].reverse()
 const audioId = (a: Account, r: AudioResult) => `audio.${a.account_id}.${r.run_id}.${r.time}`
 const audioKind = (r?: AudioResult) => !r ? 'idle' : r.audio_result === 'accepted' ? 'ok' : r.audio_result === 'unsupported' ? 'bad' : 'err'
 const audioLabel = (r?: AudioResult) => !r ? '尚未测试' : r.audio_result === 'accepted' ? '音频已接受' : r.audio_result === 'unsupported' ? '确认降智' : '无法判断'
@@ -254,7 +278,6 @@ function selectAllAudio(checked: boolean) {
 
 const variant = ref('original')
 const plSelected = ref<string[]>([])
-const plExpanded = ref<string[]>([])
 const plBatch = ref(false)
 const plStop = ref(false)
 const clearing = ref(false)
@@ -263,7 +286,6 @@ const detail = ref<HTMLDialogElement>()
 const clearDialog = ref<HTMLDialogElement>()
 const activePage = shallowRef<{ account: Account; result: PelicanResult }>()
 const lastPelican = (a: Account) => a.pelicans?.at(-1)
-const pelicanHistory = (a: Account) => [...(a.pelicans || [])].reverse()
 const variantLabel = (id: string) => snapshot.value?.pelican_variants.find(v => v.id === id)?.label || id
 const plTargets = computed(() => visibleAccounts.value.filter(a => a.enabled && (!plSelected.value.length || plSelected.value.includes(a.account_id))))
 const plAllSelected = computed(() => selectableAccounts.value.length > 0 && selectableAccounts.value.every(a => plSelected.value.includes(a.account_id)))
@@ -452,19 +474,17 @@ onUpdated(() => {
             <span class="compact-only">时间为北京时间</span>
           </div>
           <div v-if="!visibleAccounts.length" class="empty">没有符合条件的 OpenAI 账号</div>
-          <article v-for="{ account: a, records, latest, score } in textRows" :key="a.account_id" class="row" :class="{open:textPage.expanded.includes(a.account_id)}">
-            <div class="list-row row-main" @click="textPage.expanded=toggle(textPage.expanded,a.account_id)">
+          <article v-for="{ account: a, records, latest, score } in textRows" :key="a.account_id" class="row">
+            <div class="list-row row-main" @click="openHistory(a)">
               <label class="select-cell" @click.stop><input type="checkbox" :checked="textPage.selected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="textPage.selected=toggle(textPage.selected,a.account_id)" /></label>
-              <AccountInfo :account="a" :expanded="textPage.expanded.includes(a.account_id)" :history-id="'history-'+a.account_id"
-                :last="time(latest?.time)" :next="nextInspectionTime(a.next_inspection_at_ms)"
-                @toggle="textPage.expanded=toggle(textPage.expanded,a.account_id)" />
+              <AccountInfo :account="a" :last="time(latest?.time)" :next="nextInspectionTime(a)"
+                @history="openHistory(a)" />
               <div class="latest"><template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />测试中</span></template><template v-else-if="latest"><div class="latest-top"><span class="verdict" :class="textVerdict(textMode, latest).kind"><UiIcon :name="textVerdict(textMode, latest).icon" />{{ textVerdict(textMode, latest).label }}</span><span class="model-meta meta mono" :title="latest?.model+' / '+latest?.effort">{{ latest?.model }} / {{ latest?.effort }}</span></div><div class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((latest?.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric" title="输入 Token"><UiIcon name="arrow-down" />{{ latest?.input_tokens ?? '—' }}</span><span class="metric" title="输出 Token"><UiIcon name="arrow-up" />{{ latest?.output_tokens ?? '—' }}</span></div></template><span v-else class="none">尚未测试</span></div>
               <div class="row-meta"><div class="rate"><span class="compact-only">{{ textMode==='tibo' ? '正常率' : '正确率' }}</span><b class="mono">{{ score.rate }}</b><small v-if="score.total" class="mono">{{ score.passed }}/{{ score.total }}</small></div><div class="marks" aria-label="最近 20 次测试"><button v-for="r in records" :key="answerId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === answerId(a,r) ? 'active-result-details' : undefined"
                 @mouseenter="showTip($event,a,r)" @mouseleave="hideTip"
-                @focus="showTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+textVerdict(textMode, r).label" @click.stop="textPage.expanded.includes(a.account_id) || (textPage.expanded=toggle(textPage.expanded,a.account_id))"><UiIcon :name="textVerdict(textMode, r).icon" class="mark" :class="[textVerdict(textMode, r).kind,{dim:!scopedResult(r)}]" /></button></div><div class="inspection-cell" @click.stop><span class="compact-only">自动巡检</span><label class="switch" :title="'下次巡检 '+nextInspectionTime(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div></div>
+                @focus="showTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+textVerdict(textMode, r).label" aria-haspopup="dialog" @click.stop="openHistory(a,r)"><UiIcon :name="textVerdict(textMode, r).icon" class="mark" :class="[textVerdict(textMode, r).kind,{dim:!scopedResult(r)}]" /></button></div><div class="inspection-cell" @click.stop><span class="compact-only">自动巡检</span><label class="switch" :title="'下次巡检 '+nextInspectionTime(a)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div></div>
               <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch" @click.stop="runSingle(textMode, a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</ZButton>
             </div>
-            <section v-if="textPage.expanded.includes(a.account_id)" :id="'history-'+a.account_id" class="history-panel"><div class="history-title">历史记录</div><div class="result-history"><div v-if="!records.length" class="none">暂无测试记录</div><article v-for="r in [...records].reverse()" :key="answerId(a,r)" class="history-card"><div class="history-card-head record-meta"><div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div><span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span class="metric">输入 {{ r.input_tokens ?? '—' }}</span><span class="metric">输出 {{ r.output_tokens ?? '—' }}</span><span class="metric">推理 {{ r.reasoning_tokens ?? '—' }}</span></span></div><div class="history-card-body"><div class="answer" :class="{expanded:answerExpanded.includes(answerId(a,r))}"><span class="verdict" :class="textVerdict(textMode, r).kind"><UiIcon :name="textVerdict(textMode, r).icon" />{{ textVerdict(textMode, r).label }}</span><button class="answer-toggle" type="button" :aria-expanded="answerExpanded.includes(answerId(a,r))" @click="answerExpanded=toggle(answerExpanded,answerId(a,r))"><UiIcon name="chevron-right" class="chev" />{{ answerExpanded.includes(answerId(a,r)) ? '收起' : '展开' }}</button><div class="answer-content" :class="r.error ? 'error' : 'markdown'"><template v-if="r.error">{{ r.error }}</template><template v-else-if="textMode==='tibo'">{{ r.answer }}</template><ZMarkdown v-else :source="r.answer || ''" /></div></div></div></article></div></section>
           </article>
         </section>
       </section>
@@ -505,12 +525,11 @@ onUpdated(() => {
             <span class="compact-only">时间为北京时间</span>
           </div>
           <div v-if="!visibleAccounts.length" class="empty">没有符合条件的 OpenAI 账号</div>
-          <article v-for="a in visibleAccounts" :key="a.account_id" class="row" :class="{open:plExpanded.includes(a.account_id)}">
-            <div class="list-row row-main" @click="plExpanded=toggle(plExpanded,a.account_id)">
+          <article v-for="a in visibleAccounts" :key="a.account_id" class="row">
+            <div class="list-row row-main" @click="openHistory(a)">
               <label class="select-cell" @click.stop><input type="checkbox" :checked="plSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || plBatch" @change="plSelected=toggle(plSelected,a.account_id)" /></label>
-              <AccountInfo :account="a" :expanded="plExpanded.includes(a.account_id)" :history-id="'pl-history-'+a.account_id"
-                :last="time(lastPelican(a)?.time)" :next="nextInspectionTime(a.next_inspection_at_ms)"
-                @toggle="plExpanded=toggle(plExpanded,a.account_id)" />
+              <AccountInfo :account="a" :last="time(lastPelican(a)?.time)" :next="nextInspectionTime(a)"
+                @history="openHistory(a)" />
               <div class="latest">
                 <template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />测试中</span></template>
                 <template v-else-if="lastPelican(a)">
@@ -534,19 +553,6 @@ onUpdated(() => {
               </div>
               <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || plBatch || clearing" @click.stop="runSingle('pelican', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</ZButton>
             </div>
-            <section v-if="plExpanded.includes(a.account_id)" :id="'pl-history-'+a.account_id" class="history-panel">
-              <div class="history-title">绘图历史记录</div>
-              <div class="result-history">
-                <div v-if="!a.pelicans?.length" class="none">暂无测试记录</div>
-                <article v-for="r in pelicanHistory(a)" :key="r.id" class="history-card">
-                  <div class="history-card-head record-meta">
-                    <div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="tag">{{ variantLabel(r.variant) }}</span><span class="metric mono">{{ r.model }} / {{ r.effort }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div>
-                    <span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span v-if="r.input_tokens != null" class="metric">输入 {{ r.input_tokens }}</span><span v-if="r.output_tokens != null" class="metric">输出 {{ r.output_tokens }}</span><span v-if="r.reasoning_tokens != null" class="metric">推理 {{ r.reasoning_tokens }}</span></span>
-                  </div>
-                  <div class="history-card-body"><PelicanPreview v-if="r.status==='completed'" :result="r" :load="() => loadPage(a,r)" @open="openPelican($event,a,r)" /><span v-else class="detail-warning">{{ r.error || '未生成画面' }}</span></div>
-                </article>
-              </div>
-            </section>
           </article>
         </section>
         <dialog ref="detail" class="result-dialog pelican-dialog" aria-labelledby="pelican-detail-title" @close="activePage=undefined" @click.self="detail?.close()">
@@ -599,12 +605,11 @@ onUpdated(() => {
             <span class="compact-only">时间为北京时间</span>
           </div>
           <div v-if="!visibleAccounts.length" class="empty">没有符合条件的 OpenAI 账号</div>
-          <article v-for="a in visibleAccounts" :key="a.account_id" class="row" :class="{open:auExpanded.includes(a.account_id)}">
-            <div class="list-row row-main" @click="auExpanded=toggle(auExpanded,a.account_id)">
+          <article v-for="a in visibleAccounts" :key="a.account_id" class="row">
+            <div class="list-row row-main" @click="openHistory(a)">
               <label class="select-cell" @click.stop><input type="checkbox" :checked="auSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || auBatch" @change="auSelected=toggle(auSelected,a.account_id)" /></label>
-              <AccountInfo :account="a" :expanded="auExpanded.includes(a.account_id)" :history-id="'audio-history-'+a.account_id"
-                :last="time(lastAudio(a)?.time)" :next="nextInspectionTime(a.next_inspection_at_ms)"
-                @toggle="auExpanded=toggle(auExpanded,a.account_id)" />
+              <AccountInfo :account="a" :last="time(lastAudio(a)?.time)" :next="nextInspectionTime(a)"
+                @history="openHistory(a)" />
               <div class="latest">
                 <template v-if="busyAccount(a)"><span class="verdict"><UiIcon name="loader" class="spin" />快检中</span></template>
                 <template v-else-if="lastAudio(a)">
@@ -624,28 +629,12 @@ onUpdated(() => {
                 <div class="marks" aria-label="最近 20 次音频快检">
                   <button v-for="r in a.audios" :key="audioId(a,r)" class="mark-hit" type="button" :aria-describedby="tip?.id === audioId(a,r) ? 'active-result-details' : undefined"
                     @mouseenter="showAudioTip($event,a,r)" @mouseleave="hideTip"
-                    @focus="showAudioTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+audioLabel(r)" @click.stop="auExpanded.includes(a.account_id) || (auExpanded=toggle(auExpanded,a.account_id))"><UiIcon :name="audioIcon(r)" class="mark" :class="audioKind(r)" /></button>
+                    @focus="showAudioTip($event,a,r)" @blur="hideTip" :aria-label="time(r.time)+' '+r.model+' '+audioLabel(r)" aria-haspopup="dialog" @click.stop="openHistory(a,r)"><UiIcon :name="audioIcon(r)" class="mark" :class="audioKind(r)" /></button>
                 </div>
-                <div class="inspection-cell" @click.stop><span class="compact-only">自动巡检</span><label class="switch" :title="'下次巡检 '+nextInspectionTime(a.next_inspection_at_ms)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div>
+                <div class="inspection-cell" @click.stop><span class="compact-only">自动巡检</span><label class="switch" :title="'下次巡检 '+nextInspectionTime(a)"><input type="checkbox" role="switch" :checked="a.state.inspection_enabled!==false" :disabled="busyAccount(a)" :aria-label="a.name+' 自动巡检'" @change="inspect(a)" /></label></div>
               </div>
               <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || auBatch" @click.stop="runSingle('audio', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'audio'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '快检中' : '快检' }}</ZButton>
             </div>
-            <section v-if="auExpanded.includes(a.account_id)" :id="'audio-history-'+a.account_id" class="history-panel">
-              <div class="history-title">音频快检历史</div>
-              <div class="result-history">
-                <div v-if="!audioHistory(a).length" class="none">暂无音频快检记录</div>
-                <article v-for="r in audioHistory(a)" :key="audioId(a,r)" class="history-card">
-                  <div class="history-card-head record-meta">
-                    <div class="result-meta"><span class="metric"><UiIcon name="calendar" />{{ time(r.time) }}</span><span class="metric mono">{{ r.model }} / {{ r.sample_id || 'audio-A1' }}</span><span v-if="r.inspection" class="tag">自动巡检</span></div>
-                    <span class="metrics"><span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span><span v-if="r.input_tokens != null" class="metric">输入 {{ r.input_tokens }}</span><span v-if="r.output_tokens != null" class="metric">输出 {{ r.output_tokens }}</span><span v-if="r.reasoning_tokens != null" class="metric">推理 {{ r.reasoning_tokens }}</span></span>
-                  </div>
-                  <div class="history-card-body audio-card-body">
-                    <span class="verdict" :class="audioKind(r)"><UiIcon :name="audioIcon(r)" />{{ audioLabel(r) }}</span>
-                    <span class="audio-detail" :class="{error: r.audio_result === 'inconclusive' || r.audio_result === 'unsupported'}">{{ r.error || r.message || '—' }}</span>
-                  </div>
-                </article>
-              </div>
-            </section>
           </article>
         </section>
       </section>
@@ -689,6 +678,49 @@ onUpdated(() => {
         </form>
         <RelayHours v-if="relayMounted" ref="relay" class="relay-card" @updated="refresh()" />
       </section>
+      <HistoryDialog v-if="historyAccount" :account="historyAccount" :mode-label="inspectionModeLabel(historyMode)"
+        :count="historyRows.length" @close="historyRequest=undefined">
+        <article v-for="{ key: recordKey, record: r } in historyRows" :key="recordKey" class="history-card"
+          :aria-current="recordKey === historyRequest?.selected">
+          <div class="history-card-head">
+            <div class="result-meta">
+              <time class="metric" :datetime="r.time"><UiIcon name="calendar" />{{ time(r.time) }}</time>
+              <span v-if="r.inspection" class="tag">自动巡检</span>
+              <span v-if="'variant' in r" class="tag">{{ variantLabel(r.variant) }}</span>
+              <span>{{ r.model }} / {{ 'audio_result' in r ? r.sample_id || 'audio-A1' : r.effort }}</span>
+            </div>
+            <div class="metrics">
+              <span class="metric" title="耗时"><UiIcon name="clock" />{{ ((r.duration_ms || 0)/1000).toFixed(1) }}s</span>
+              <span v-if="r.input_tokens != null">输入 {{ r.input_tokens }}</span>
+              <span v-if="r.output_tokens != null">输出 {{ r.output_tokens }}</span>
+              <span v-if="r.reasoning_tokens != null">推理 {{ r.reasoning_tokens }}</span>
+            </div>
+          </div>
+          <div v-if="'variant' in r" class="history-card-body">
+            <PelicanPreview v-if="r.status==='completed'" :result="r" :load="() => loadPage(historyAccount!,r)"
+              @open="openPelican($event,historyAccount!,r)" />
+            <span v-else class="detail-warning">{{ r.error || '未生成画面' }}</span>
+          </div>
+          <div v-else-if="'audio_result' in r" class="history-card-body">
+            <span class="verdict" :class="audioKind(r)"><UiIcon :name="audioIcon(r)" />{{ audioLabel(r) }}</span>
+            <span class="audio-detail" :class="{error: r.audio_result !== 'accepted'}">{{ r.error || r.message || '—' }}</span>
+          </div>
+          <div v-else class="answer" :class="{expanded:answerExpanded.includes(recordKey)}">
+            <span class="verdict" :class="textVerdict(textMode, r).kind">
+              <UiIcon :name="textVerdict(textMode, r).icon" />{{ textVerdict(textMode, r).label }}
+            </span>
+            <button type="button" class="answer-toggle" :aria-expanded="answerExpanded.includes(recordKey)"
+              @click="answerExpanded=toggle(answerExpanded,recordKey)">
+              <UiIcon name="chevron-right" class="chev" />{{ answerExpanded.includes(recordKey) ? '收起' : '展开' }}
+            </button>
+            <div class="answer-content" :class="r.error ? 'error' : 'markdown'">
+              <template v-if="r.error">{{ r.error }}</template>
+              <template v-else-if="textMode==='tibo'">{{ r.answer }}</template>
+              <ZMarkdown v-else :source="r.answer || ''" />
+            </div>
+          </div>
+        </article>
+      </HistoryDialog>
       <ZPopover :model-value="!!tip" :reference-element="tip?.anchor" role="tooltip" placement="top"
         class="result-popover-host" transition="instant" @update:model-value="open => { if (!open) tip = null }">
         <template #reference></template>
