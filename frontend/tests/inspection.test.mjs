@@ -1,6 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inspectionPace } from '../src/inspection.ts'
+import { inspectionPace, snapshotPolicy } from '../src/inspection.ts'
+
+test('切换到全部巡检组：编辑中保留草稿，保存后拒绝旧轮询并接收新快照', () => {
+  const current = { settings: { enabled: true, group_id: 'night' }, settings_version: 3 }
+  const draft = { group_id: '', enabled: true }
+  assert.equal(snapshotPolicy(undefined, undefined, draft), 'sync')
+  assert.equal(snapshotPolicy(current, 3, draft), 'keep-draft')
+  current.settings.group_id = ''
+  current.settings_version = 4
+  assert.equal(snapshotPolicy(current, 3, draft), 'discard')
+  assert.equal(snapshotPolicy(current, 4, draft), 'sync')
+  assert.equal(snapshotPolicy(current, null, draft), 'discard')
+})
 
 test('调度说明只使用换号秒数与并发数，不混用单账号复检分钟数', () => {
   const settings = { inspection_concurrency: 3, inspection_interval_seconds: 5, min_wait_minutes: 30 }

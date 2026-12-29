@@ -1,7 +1,29 @@
 // Run with Node 24: node --test frontend/tests/runFeedback.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { batchSummary, candyOutcome, historyEntries, historyKey, newRunId, recordOutcome, textRecords, textScore, textVerdict } from '../src/runFeedback.ts'
+import { batchSummary, candyOutcome, historyEntries, historyKey, historyScore, listScore, newRunId, recordOutcome, textRecords, textScore, textVerdict } from '../src/runFeedback.ts'
+
+test('当前配置没有有效回答才标为历史；零分不回退，模型首尾空格不影响匹配', () => {
+  const pass = { model: 'm', effort: 'low', status: 'completed', ok: true }
+  const records = [pass, { ...pass, effort: 'high', ok: false }, { ...pass, model: 'm2' }]
+  assert.deepEqual(listScore(records, ' m ', 'high'), { passed: 0, total: 1, rate: '0%', historical: false })
+  assert.deepEqual(listScore(records, 'm3', 'low'), { passed: 2, total: 3, rate: '67%', historical: true })
+  assert.deepEqual(historyScore(records), { passed: 2, total: 3, rate: '67%' })
+})
+
+test('仅统计同一题目的有效判定，失败、跳过、无法判断和缺失判定不充当零分', () => {
+  const pass = { model: 'm', effort: 'low', status: 'completed', ok: true }
+  const state = { results: [pass], tibo_results: [
+    { ...pass, status: 'failed' }, { ...pass, skipped: true }, { ...pass, error: 'timeout' },
+    { ...pass, status: 'inconclusive' }, { ...pass, ok: undefined },
+  ] }
+  assert.equal(historyScore(textRecords(state, 'candy')).rate, '100%')
+  for (const records of [[], textRecords(state, 'tibo')]) {
+    assert.deepEqual(listScore(records, 'm', 'low'), { passed: 0, total: 0, rate: '—', historical: false })
+  }
+  state.tibo_results.push({ ...pass, model: 'other', ok: false })
+  assert.deepEqual(listScore(textRecords(state, 'tibo'), 'm', 'low'), { passed: 0, total: 1, rate: '0%', historical: true })
+})
 
 test('停用账号可按模式查看历史，弹窗最新优先且不改变列表的记录顺序', () => {
   const old = { run_id: 'one', time: '2026-12-29T02:00:00Z', answer: '21' }

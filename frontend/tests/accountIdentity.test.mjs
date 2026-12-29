@@ -5,6 +5,31 @@ import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions, in
 const a = { account_id: 'acc-a', name: '运营一组', email: 'Alpha@example.com', alias: '#0123abcdef' }
 const b = { account_id: 'acc-b', name: '备用', email: null, alias: '#fedcba9876' }
 
+test('仅停用可叠加搜索、分组和脱敏，启用与全部视图仍按原顺序返回', () => {
+  const active = { ...a, enabled: true, group_ids: ['a'] }
+  const disabled = { ...b, enabled: false, group_ids: ['a', 'b'] }
+  const other = { ...b, enabled: false, group_ids: [], account_id: 'acc-c' }
+  const rows = [active, disabled, other]
+  assert.deepEqual(accountRows(rows, '', false, 'enabled'), [active])
+  assert.deepEqual(accountRows(rows, '', false, 'disabled'), [disabled, other])
+  assert.deepEqual(accountRows(rows, '', false, 'all'), rows)
+  assert.deepEqual(accountRows(rows.filter(row => inGroup(row, 'a')), '备用', true, 'disabled'),
+    [{ ...disabled, name: '账号 ' + disabled.alias }])
+  assert.deepEqual(accountRows(rows, '运营', false, 'disabled'), [])
+})
+
+test('列表、待保存和生效分组独立；保存全部后，其他组、交叉组、未分组均不再排除', () => {
+  const saved = { enabled: true, group_id: 'night' }
+  const draft = { ...saved, group_id: 'day' }
+  assert.deepEqual(accountGroupIds([], 'manual', draft.group_id, saved.group_id), ['manual', 'day', 'night'])
+  draft.group_id = ''
+  const other = { enabled: true, state: {}, group_ids: ['day'] }
+  assert.equal(inspectionExclusion(other, saved), '不在巡检组')
+  for (const group_ids of [['day'], ['night', 'day'], []]) {
+    assert.equal(inspectionExclusion({ ...other, group_ids }, draft), '')
+  }
+})
+
 test('交叉绑定不互斥；列表切换分组不改变已保存的巡检范围', () => {
   const shared = { ...a, enabled: true, group_ids: ['a', 'b'], state: {} }
   const single = { ...b, enabled: true, group_ids: ['b'], state: {} }

@@ -17,11 +17,29 @@ export function historyEntries(account: Account, mode: InspectionMode) {
   return (records ?? []).map(record => ({ key: historyKey(record), record })).reverse()
 }
 
-// 只统计当前模型和推理强度下有明确结论的回答。
-export function textScore(records: Result[], model: string, effort: string) {
-  const graded = records.filter(r => r.model === model && r.effort === effort && r.status === 'completed' && !r.error && !r.skipped)
+// 历史弹窗按本题保留的全部有效判定统计，缺少判定的旧记录不算作答错。
+export function historyScore(records: Result[]) {
+  const graded = records.filter(r => r.status === 'completed' && typeof r.ok === 'boolean' && !r.error && !r.skipped)
   const passed = graded.filter(r => r.ok).length
   return { passed, total: graded.length, rate: graded.length ? Math.round(passed / graded.length * 100) + '%' : '—' }
+}
+
+// 模型名称的首尾空格不应使同一次测试在结果标记和正确率中分属两种配置。
+export function matchesTextScope(record: Result, model: string, effort: string) {
+  return record.model?.trim() === model.trim() && record.effort === effort
+}
+
+// 只统计当前模型和推理强度下有明确结论的回答。
+export function textScore(records: Result[], model: string, effort: string) {
+  return historyScore(records.filter(r => matchesTextScope(r, model, effort)))
+}
+
+// 当前配置没有有效样本时，单独标明历史口径，不能用历史覆盖有效的 0%。
+export function listScore(records: Result[], model: string, effort: string) {
+  const current = textScore(records, model, effort)
+  if (current.total) return { ...current, historical: false }
+  const history = historyScore(records)
+  return { ...history, historical: history.total > 0 }
 }
 
 // 列表、提示和历史共用后端判定，不从模型的原始文本二次猜测结论。

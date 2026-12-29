@@ -56,6 +56,8 @@ pre, code, .drawing-source textarea { font-family: var(--z-font-family-code, mon
 .global-flash.success { background: var(--z-color-success-container); }
 .global-flash[data-tone="warning"] { background: var(--z-color-warning-container); }
 .global-flash[data-tone="error"] { background: var(--z-color-error-container); }
+.scope-note { flex-wrap: wrap; font-size: var(--z-font-size); color: var(--muted); }
+.scope-note button { color: var(--accent); font-weight: 500; }
 .notice-close { margin-left: auto; width: 26px; font-size: 20px; }
 
 /* 原生表单跟随 ZSelect 的控件高度、填充和焦点色，不覆盖 UI 库内部样式。 */
@@ -98,11 +100,14 @@ input[type=checkbox]:disabled { opacity: .55; cursor: not-allowed; }
 .legend { gap: 6px 16px; }
 
 /* 账号列表：表头和账号共用列宽。折叠到窄屏时保持操作、排期和结果可见。 */
-.accounts { --columns: 16px minmax(0,1.1fr) minmax(0,1fr) 56px 180px 198px 62px 80px; }
+.accounts { --columns: 16px minmax(0,1.1fr) minmax(0,1fr) 64px 180px 198px 62px 80px; }
 #audio-panel .accounts { --columns: 16px minmax(0,1.1fr) minmax(0,1fr) 180px 198px 62px 80px; }
 #pelican-panel .accounts { --columns: 16px minmax(0,1fr) minmax(0,1fr) 150px 198px 80px; }
 .section-head { padding: var(--space); flex-wrap: wrap; }
 .credential-head h2 { margin-right: auto; display: flex; align-items: center; gap: 8px; }
+.account-status { font-size: var(--z-font-size); }
+.account-status button { padding: 0 12px; }
+.account-note { flex-basis: 100%; color: var(--muted); font-size: var(--z-font-size); }
 .account-count, .tag { background: var(--z-color-fill-tertiary); color: var(--muted); border-radius: var(--z-border-radius-sm); font-size: var(--z-font-size-sm); font-weight: 500; padding: 1px 7px; }
 .credential-filters { min-width: 0; }
 .account-search { width: 230px; max-width: 100%; }
@@ -137,12 +142,15 @@ input[type=checkbox]:disabled { opacity: .55; cursor: not-allowed; }
 .verdict.err { background: var(--z-color-warning-container); }
 .rate { display: grid; font-size: 15px; gap: 2px; }
 .rate small, .compact-only { color: var(--soft); font-size: var(--z-font-size-sm); }
+.rate-history { font-size: var(--z-font-size-sm); color: var(--accent); }
 .marks { display: grid; grid-template-columns: repeat(10, 18px); gap: 3px 0; }
 .mark-hit { width: 18px; height: 20px; display: grid; place-items: center; }
 .mark-hit:hover { transform: scale(1.15); }
 .mark { width: 15px; height: 15px; stroke-width: 2; }
 .skip { color: var(--soft); }
 .inspection-cell { justify-content: center; }
+.inspection-cell.when-enabled { flex-direction: column; }
+.when-enabled .meta { font-size: var(--z-font-size-sm); }
 .center { text-align: center; }
 .test-button { justify-self: center; }
 .compact-only { display: none; }
@@ -183,7 +191,7 @@ input[type=checkbox]:disabled { opacity: .55; cursor: not-allowed; }
 .mode-selector { display: flex; flex-wrap: wrap; padding: 4px; background: var(--z-color-fill-tertiary); border-radius: var(--z-border-radius-lg); gap: 3px; }
 .mode-option { flex: 1 1 auto; border-radius: var(--z-border-radius); color: var(--muted); min-height: var(--z-control-height-sm); }
 .mode-option:hover { color: var(--accent); }
-.mode-option[aria-checked="true"] { color: var(--accent); background: var(--surface); box-shadow: var(--z-card-shadow); font-weight: 600; }
+.mode-option[aria-checked="true"], .mode-option[aria-pressed="true"] { color: var(--accent); background: var(--surface); box-shadow: var(--z-card-shadow); font-weight: 600; }
 .relay-card .settings-grid > [role="status"] { padding: 12px; border-radius: var(--z-border-radius); background: var(--sunken); font-size: var(--z-font-size); color: var(--muted); }
 
 /* 保持作品的 800×600 画布和缩放比例，不让主题改变生成的页面。 */
@@ -251,7 +259,8 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   .toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .toolbar:not(#audio-toolbar) > .field:nth-child(3), .toolbar > button { grid-column: 1 / -1; }
   .credential-head { gap: 10px; }
-  .credential-head h2 { flex: 1 0 55%; }
+  .credential-head h2 { flex: 1 0 auto; }
+  .account-status button { padding: 0 8px; }
   .credential-filters { flex: 1 1 55%; }
   .credential-filters:empty { display: none; }
   .account-search { width: 100%; }

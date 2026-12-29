@@ -62,6 +62,7 @@ onBeforeUnmount(() => {
           <span v-if="!account.enabled" class="tag">已停用</span>
           <span class="zone">北京时间</span>
         </div>
+        <slot name="summary" />
       </div>
       <ZButton class="icon-button" variant="text" aria-label="关闭历史记录" @click="dialog?.close()"><UiIcon name="x" /></ZButton>
     </header>
@@ -81,13 +82,17 @@ onBeforeUnmount(() => {
 }
 .history-dialog[open] { display: flex; flex-direction: column; }
 .history-header { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: var(--space); border-bottom: 1px solid var(--line); }
-.history-identity { min-width: 0; }
-h2, #history-account { display: flex; gap: 9px; align-items: center; }
+.history-identity { min-width: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.history-identity :slotted(.history-score) { grid-column: 2; grid-row: 1 / 3; margin-left: 12px; color: var(--muted); font-size: var(--z-font-size); }
+h2, #history-account { grid-column: 1; display: flex; gap: 9px; align-items: center; }
 #history-account { color: var(--muted); font-size: var(--z-font-size); margin-top: 4px; }
 .tag, .zone { flex: none; }
 .zone { padding-left: 9px; border-left: 1px solid var(--line); color: var(--soft); }
 .result-history { position: relative; overflow: auto; overscroll-behavior: contain; }
 .result-history:focus-visible { outline: 2px solid var(--z-color-primary); outline-offset: -2px; }
+@media (max-width: 640px) {
+  .history-identity :slotted(.history-score) { grid-column: 1; grid-row: auto; margin: 4px 0 0; }
+}
 @media (max-width: 500px) {
   .history-dialog { width: calc(100vw - 20px); max-height: calc(var(--history-height) * .92); }
 }
