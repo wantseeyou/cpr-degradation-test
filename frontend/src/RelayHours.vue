@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { ZButton } from '@codex-proxy/ui'
 import { request } from './api'
 import UiIcon from './UiIcon.vue'
 
@@ -87,12 +88,12 @@ defineExpose({refresh: () => { if (!changed.value) void sync() }})
           <label class="field"><span>暂停时间</span><input type="time" v-model="draft.start" required :disabled="busy"></label>
           <label class="field"><span>恢复时间</span><input type="time" v-model="draft.end" required :disabled="busy"></label>
           <template v-if="!draft.external">
-            <label class="field"><span>固定时区（不自动切换夏令时）</span>
-              <select v-model="draft.offset" :disabled="busy"><option v-for="n in offsets" :value="n" :key="n">{{ zone(n) }}</option></select>
+            <label class="field settings-span"><span>固定时区（不自动切换夏令时）</span>
+              <span class="native-select"><select v-model="draft.offset" :disabled="busy"><option v-for="n in offsets" :value="n" :key="n">{{ zone(n) }}</option></select></span>
             </label>
             <div class="settings-span days" role="group" aria-label="暂停开始日">
               <span>暂停开始日</span>
-              <button v-for="(day,i) in week" :key="day" type="button" class="btn"
+              <button v-for="(day,i) in week" :key="day" type="button"
                 :aria-pressed="!!((draft.days ?? 0) & (1<<i))" :disabled="busy" @click="toggle(i)">周{{ day }}</button>
             </div>
             <label v-if="draft.can_gate" class="settings-span">
@@ -110,14 +111,15 @@ defineExpose({refresh: () => { if (!changed.value) void sync() }})
       <p v-if="error" role="alert" class="settings-span detail-warning">{{ error }}</p>
       <div class="settings-span settings-save">
         <span v-if="busy">正在同步…</span>
-        <button type="button" class="btn ghost" :disabled="busy" @click="sync()">{{ changed ? '放弃修改并重读' : '重新读取' }}</button>
-        <button type="submit" class="btn" :disabled="busy || !valid || !changed || !!(draft?.enabled && draft.gate && !confirmed)"><UiIcon name="save" />保存时段</button>
+        <ZButton variant="plain" :disabled="busy" @click="sync()">{{ changed ? '放弃修改并重读' : '重新读取' }}</ZButton>
+        <ZButton type="primary" native-type="submit" :disabled="busy || !valid || !changed || !!(draft?.enabled && draft.gate && !confirmed)"><UiIcon name="save" />保存时段</ZButton>
       </div>
     </div>
   </form>
 </template>
 <style scoped>
-.days { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
-.days button[aria-pressed=false] { background:transparent; color:inherit; border:1px solid currentColor }
-.days button[aria-pressed=true] { background:#235fac;color:white }
+.days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+.days span { grid-column: 1 / -1; }
+.days button { min-height: var(--z-control-height-sm); border-radius: var(--z-border-radius-sm); background: var(--sunken); }
+.days button[aria-pressed=true] { background: var(--z-color-primary-container); color: var(--z-color-primary-on-container); box-shadow: inset 0 0 0 1px var(--z-color-primary-border); }
 </style>

@@ -23,6 +23,15 @@ test('无成员或缺少名称时保持原 ID，改名后更新显示而不改�
   assert.deepEqual(accountGroupOptions(accountGroupIds([], ''), {}, false), [{ value: '', label: '全部 OpenAI 分组' }])
 })
 
+test('切换手动筛选后仍能显示已保存的巡检分组，空组和脱敏模式也不误报为全部账号', () => {
+  const ids = accountGroupIds([{ group_ids: ['grp_manual'] }], 'grp_manual', 'grp_saved')
+  const names = { grp_manual: '临时测试', grp_saved: '夜间巡检' }
+  assert.equal(accountGroupOptions(ids, names, false).find(g => g.value === 'grp_saved').label, '夜间巡检')
+  assert.equal(accountGroupOptions(ids, names, true).find(g => g.value === 'grp_saved').label, '分组 2')
+  assert.deepEqual(accountGroupIds([], 'grp_saved', 'grp_saved'), ['grp_saved'])
+  assert.deepEqual(accountGroupIds([], '', ''), [])
+})
+
 test('管理页显示名称与邮箱，兼容原账号编号和飞书别名搜索', () => {
   for (const query of ['运营', ' alpha@EXAMPLE ', 'ACC-A', '账号 #0123abcdef', '#0123ABCDEF', '0123abcdef']) {
     assert.deepEqual(accountRows([a, b], query, false), [a])

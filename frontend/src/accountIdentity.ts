@@ -1,9 +1,10 @@
 import type { Account, Snapshot } from './api'
 
-// 汇总 OpenAI 账号所属分组，保留暂时没有成员的已选分组，避免误选全部账号。
-export function accountGroupIds(accounts: Account[], selected: string) {
+// 保留当前筛选和实际巡检的分组，即使暂时没有成员，也能分别显示两者的名称。
+export function accountGroupIds(accounts: Account[], selected: string, saved?: string) {
   const ids = new Set(accounts.flatMap(a => a.group_ids))
   if (selected) ids.add(selected)
+  if (saved) ids.add(saved)
   return [...ids]
 }
 
