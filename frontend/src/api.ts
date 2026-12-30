@@ -51,11 +51,27 @@ declare global {
     codexProxyPlugin: { request(input: {method: string; path: string; contentType?: string; body?: string}): Promise<{status: number; contentType: string; body: ArrayBuffer}> }
   }
 }
-export async function request<T>(path: string, data?: unknown): Promise<T> {
-  const reply = await window.codexProxyPlugin.request({ path, method: data === undefined ? 'GET' : 'POST', ...(data === undefined ? {} : {contentType: 'application/json', body: JSON.stringify(data)}) })
-  const value = JSON.parse(new TextDecoder().decode(reply.body))
-  if (reply.status < 200 || reply.status >= 300) throw new Error(value?.error?.message || `加载失败（${reply.status}）`)
-  return value as T
+// 与 CPR 的 MAXIMUM_MANAGEMENT_IN_FLIGHT 一致；高并发测试期间刷新、翻页和预览也共用这条通道。
+const managementSlots = 8
+const waiting: Array<() => void> = []
+let inFlight = 0
+
+// 超过宿主上限时排队而不是丢弃请求。停止批量仅阻止还没交给宿主的请求。
+export async function request<T>(path: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+  if (inFlight < managementSlots) inFlight++
+  else await new Promise<void>(resolve => waiting.push(resolve))
+  try {
+    if (signal?.aborted) throw signal.reason
+    const reply = await window.codexProxyPlugin.request({ path, method: data === undefined ? 'GET' : 'POST', ...(data === undefined ? {} : {contentType: 'application/json', body: JSON.stringify(data)}) })
+    const value = JSON.parse(new TextDecoder().decode(reply.body))
+    if (reply.status < 200 || reply.status >= 300) throw new Error(value?.error?.message || `加载失败（${reply.status}）`)
+    return value as T
+  } finally {
+    // 有等待者时直接把名额移交给队首，避免新请求插队或超额。
+    const next = waiting.shift()
+    if (next) next()
+    else inFlight--
+  }
 }
 
 // 目录沿用旧快照的游标协议；只有全部目录页成功才能把筛选结果用作批量目标。

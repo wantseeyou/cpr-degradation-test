@@ -56,14 +56,22 @@ pre, code, .drawing-source textarea { font-family: var(--z-font-family-code, mon
 .global-flash.success { background: var(--z-color-success-container); }
 .global-flash[data-tone="warning"] { background: var(--z-color-warning-container); }
 .global-flash[data-tone="error"] { background: var(--z-color-error-container); }
+.batch-progress { flex-wrap: wrap; font-size: var(--z-font-size); }
+.batch-progress progress {
+  flex: 1; min-width: 72px; height: 6px; appearance: none; overflow: hidden;
+  border: none; border-radius: 3px; background: var(--line);
+}
+.batch-progress progress::-webkit-progress-bar { background: transparent; }
+.batch-progress progress::-webkit-progress-value { background: var(--z-color-primary); border-radius: inherit; }
+.batch-progress progress::-moz-progress-bar { background: var(--z-color-primary); border-radius: inherit; }
 .scope-note { flex-wrap: wrap; font-size: var(--z-font-size); color: var(--muted); }
 .scope-note button { color: var(--accent); font-weight: 500; }
 .notice-close { margin-left: auto; width: 26px; font-size: 20px; }
 
 /* 原生表单跟随 ZSelect 的控件高度、填充和焦点色，不覆盖 UI 库内部样式。 */
 .toolbar, .settings-grid { display: grid; align-items: end; gap: 16px; }
-.toolbar { padding: var(--space); grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.65fr) minmax(0,.85fr) minmax(0,.85fr) auto; }
-#audio-toolbar { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.3fr) minmax(0,1.2fr) auto; }
+.toolbar { padding: var(--space); grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.65fr) minmax(0,.85fr) minmax(0,.85fr) minmax(108px,.9fr) auto; }
+#audio-toolbar { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.3fr) minmax(0,1.2fr) minmax(108px,.8fr) auto; }
 .field { display: flex; flex-direction: column; min-width: 0; gap: 7px; }
 .field > span:first-child { color: var(--muted); font-weight: 500; }
 .field > input, .field select, .account-search {
@@ -252,11 +260,11 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   #pelican-panel .row-meta { grid-area: marks; display: block; }
   #pelican-panel .row-meta .preview { --preview-scale: .12; }
   #audio-panel .inspection-cell { grid-row: 1 / 3; }
-  .toolbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .toolbar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .toolbar:not(#audio-toolbar) > .field:nth-child(3) { grid-column: span 2; }
+  #audio-toolbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 930px) {
-  #audio-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #audio-toolbar > button { grid-column: 1 / -1; }
   #settings-panel { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 740px) {
@@ -265,8 +273,9 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   .tabs { flex: 1; justify-content: space-between; gap: 6px; }
   .tab { min-height: 48px; }
   .inspection-status { order: 1; flex-basis: 100%; border-top: 1px solid var(--line); padding: 10px 0; }
-  .toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .toolbar:not(#audio-toolbar) > .field:nth-child(3), .toolbar > button { grid-column: 1 / -1; }
+  .toolbar, #audio-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .batch-progress progress { order: 1; flex-basis: 100%; }
+  .batch-progress .mono { margin-left: auto; }
   .credential-head { gap: 10px; }
   .credential-head h2 { flex: 1 0 auto; }
   .credential-head .page-switch { margin-left: auto; }
@@ -299,6 +308,6 @@ dialog::backdrop { background: var(--z-color-bg-mask); }
   .page-switch { gap: 4px; }
   .credential-head .account-status { flex-basis: 100%; }
   #pelican-panel .credential-filters { flex-basis: 100%; }
-  #audio-toolbar > .field:nth-child(n+3) { grid-column: 1 / -1; }
+  #audio-toolbar > .field:nth-child(3), #audio-toolbar > .field:nth-child(4) { grid-column: 1 / -1; }
   .answer .answer-content { grid-column: 1 / -1; grid-row: 2; }
 }

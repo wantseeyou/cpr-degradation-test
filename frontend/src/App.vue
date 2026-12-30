@@ -3,8 +3,10 @@ import { computed, onMounted, onUnmounted, onUpdated, reactive, ref, shallowRef,
 import { batchSummary, candyOutcome, historyKey, historyScore, listScore, matchesTextScope, newRunId, recordOutcome, textRecords, textVerdict, type Outcome } from './runFeedback'
 import { accountGroupIds, accountGroupOptions, accountRows, clientKeyOptions, inGroup, inspectionExclusion, type AccountStatus } from './accountIdentity'
 import { inspectionPace, snapshotPolicy } from './inspection'
+import { maxBatchConcurrency, runAccountBatch } from './batch'
 import AccountInfo from './AccountInfo.vue'
 import AccountListHeader from './AccountListHeader.vue'
+import BatchControls from './BatchControls.vue'
 import HistoryDialog from './HistoryDialog.vue'
 import ModelPicker from './ModelPicker.vue'
 import RelayHours from './RelayHours.vue'
@@ -45,8 +47,40 @@ const textPages = reactive({
 })
 const textPage = computed(() => textPages[textMode.value])
 const busy = ref<string[]>([])
-const batch = ref(false)
-const stopBatch = ref(false)
+const batchPreference = ref<{ concurrency: number; version: number | null }>({ concurrency: 1, version: null })
+const batchSaving = ref(false)
+const batchError = ref('')
+// 四个检测页共用一次手动批次，切换标签不能重复占用管理桥的请求名额。
+const activeBatch = ref<{ label: string; total: number; finished: number; stopping: boolean; controller: AbortController }>()
+const batch = computed(() => !!activeBatch.value)
+const accountsById = computed(() => new Map(snapshot.value?.accounts.map(a => [a.account_id, a])))
+
+// 手动并发单独自动保存；冲突或回执丢失时先刷新，不能按用户未确认的并发数继续测试。
+async function syncBatchPreference(concurrency?: number) {
+  if (batchSaving.value || batch.value) return
+  batchSaving.value = true
+  batchError.value = ''
+  try {
+    const body = concurrency === undefined ? undefined : { concurrency, version: batchPreference.value.version }
+    const saved = await request<typeof batchPreference.value>('batch-settings', body)
+    if (!Number.isInteger(saved.concurrency) || saved.concurrency < 1 || saved.concurrency > maxBatchConcurrency ||
+        (body && body.concurrency !== saved.concurrency)) {
+      throw new Error('宿主返回的并发数无效')
+    }
+    batchPreference.value = saved
+  } catch (e) {
+    batchError.value = '批量并发数未同步：' + (e as Error).message
+  } finally {
+    batchSaving.value = false
+  }
+}
+
+// 已提交的请求可能已经计费，只停止领取和发送尚未提交的账号。
+function stopBatch() {
+  if (!activeBatch.value) return
+  activeBatch.value.stopping = true
+  activeBatch.value.controller.abort()
+}
 const draft = reactive<Settings>({ enabled:false, inspection_mode:'candy', pelican_variant:'original', client_key_id:'', group_id:'', model:'gpt-6.1-sol',effort:'low',min_wait_minutes:30,max_wait_minutes:30,inspection_concurrency:1,inspection_interval_seconds:30,max_tests_per_account:3,inspection_start:'07:00',inspection_end:'01:00' })
 const pace = computed(() => inspectionPace(draft))
 const draftRevision = ref<number|null>(null)
@@ -230,6 +264,7 @@ function reload() {
   error.value = notice.value = ''
   freshPage = true
   void refresh()
+  void syncBatchPreference()
   void loadGroupNames()
   void loadModels(activeKey.value)
   if (tab.value === 'settings') relay.value?.refresh()
@@ -256,13 +291,17 @@ const idlePoll = 30000
 let timer:ReturnType<typeof setInterval>
 onMounted(() => {
   void refresh(true)
+  void syncBatchPreference()
   timer = setInterval(() => {
     // 阅读历史或后台挂起时不抢占管理通道；有测试在途时才需要快速刷新。
     if (document.hidden || historyRequest.value || detail.value?.open || pageLoading.value || loading.value) return
     if (Date.now() - lastRefresh >= idlePoll || snapshot.value?.accounts.some(busyAccount)) void refresh()
   }, activePoll)
 })
-onUnmounted(()=>clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  stopBatch()
+})
 
 // Account list and history display state.
 const answerExpanded = ref<string[]>([])
@@ -336,8 +375,6 @@ function openHistory(account: Account, record?: Result | AudioResult) {
 }
 
 const auSelected = ref<string[]>([])
-const auBatch = ref(false)
-const auStop = ref(false)
 const audioModel = computed(() => snapshot.value?.audio_model || 'gpt-6.3-astra')
 const lastAudio = (a: Account) => a.audios?.at(-1)
 const audioId = (a: Account, r: AudioResult) => `audio.${a.account_id}.${r.run_id}.${r.time}`
@@ -354,8 +391,6 @@ function selectAllAudio(checked: boolean) {
 
 const variant = ref('original')
 const plSelected = ref<string[]>([])
-const plBatch = ref(false)
-const plStop = ref(false)
 const clearing = ref(false)
 const pages = new Map<string, Promise<string>>()
 const detail = ref<HTMLDialogElement>()
@@ -397,10 +432,14 @@ function openPelican(anchor: HTMLElement, account: Account, result: PelicanResul
 // 跨页任务固定启动时的计费 Key 和检测条件，切换标签后编辑的参数仅作用于下次提交。
 const testOptions = computed(() => ({
   client_key_id: key.value, model: model.value, effort: effort.value, runs: Number(runs.value), variant: variant.value,
+  concurrency: batchPreference.value.concurrency,
 }))
+// 按钮和表单提交共用同一组约束，键盘提交也不能绕过配置同步或冲突保护。
+const batchDisabled = computed(() => !!batchError.value || !key.value || !displayed.value.length || busy.value.length > 0 ||
+  (tab.value !== 'audio' && !model.value.trim()) || (tab.value === 'pelican' && clearing.value))
 
 // 使用本次提交的回执核对结果，不为每个跨页目标重读全表。
-async function testAccount(mode: InspectionMode, a: AccountRef, options = testOptions.value): Promise<Outcome> {
+async function testAccount(mode: InspectionMode, a: AccountRef, options = testOptions.value, signal?: AbortSignal): Promise<Outcome> {
   if (busyAccount(a) || !a.enabled || (mode === 'pelican' && clearing.value)) {
     return { kind: 'skipped', reason: '账号正忙或已停用。' }
   }
@@ -410,19 +449,22 @@ async function testAccount(mode: InspectionMode, a: AccountRef, options = testOp
     const common = { account_id: a.account_id, client_key_id: options.client_key_id, run_id }
     if (mode === 'candy' || mode === 'tibo') {
       const reply = await request<{ records: Pick<Result, 'run_id' | 'status' | 'error' | 'skipped'>[] }>(
-        mode === 'tibo' ? 'tibo-run' : 'run', { ...common, model: options.model, effort: options.effort, runs: options.runs })
+        mode === 'tibo' ? 'tibo-run' : 'run', { ...common, model: options.model, effort: options.effort, runs: options.runs }, signal)
       return candyOutcome(reply.records, run_id, options.runs)
     }
     if (mode === 'audio') {
-      const reply = await request<{ record?: AudioResult }>('audio-run', common)
+      const reply = await request<{ record?: AudioResult }>('audio-run', common, signal)
       return recordOutcome(reply.record)
     }
     const reply = await request<{ queued?: boolean; record?: PelicanResult }>('pelican-run', {
       ...common, model: options.model.trim(), effort: options.effort, variant: options.variant, async: true,
-    })
+      // 单测沿用后台队列默认值，只有批量任务需要限制实际绘图并发。
+      batch_concurrency: signal ? options.concurrency : undefined,
+    }, signal)
     if (reply.queued) a.pelican_running = true
     return reply.queued ? { kind: 'queued' } : recordOutcome(reply.record)
   } catch (e) {
+    if (signal?.aborted && e === signal.reason) throw e
     return { kind: 'failed', reason: e instanceof Error ? e.message : '测试请求失败，请检查宿主日志。' }
   } finally {
     busy.value = busy.value.filter(id => id !== a.account_id)
@@ -431,37 +473,40 @@ async function testAccount(mode: InspectionMode, a: AccountRef, options = testOp
 
 // 单次检测完成后立即同步当前可见页。
 async function runSingle(mode: InspectionMode, a: Account) {
+  if (batch.value) return
   error.value = notice.value = ''
   const outcome = await testAccount(mode, a)
   if (outcome.reason) error.value = outcome.reason
   await refresh(false, true)
 }
 
-// 启动时固定跨页目标，中途停止或部分失败后统一更新页面。
+// 启动时固定跨页目标和计费参数，每次补位重新检查账号启停与运行状态。
 async function runBatch(mode: InspectionMode) {
-  const { active, stop, targets, label } = {
-    candy: { active: batch, stop: stopBatch, targets: textTargets.value, label: '批量糖果测试' },
-    tibo: { active: batch, stop: stopBatch, targets: textTargets.value, label: '批量 Tibo 检测' },
-    audio: { active: auBatch, stop: auStop, targets: auTargets.value, label: '批量音频快检' },
-    pelican: { active: plBatch, stop: plStop, targets: plTargets.value, label: '批量绘图测试' },
+  const { targets, label } = {
+    candy: { targets: textTargets.value, label: '批量糖果测试' },
+    tibo: { targets: textTargets.value, label: '批量 Tibo 检测' },
+    audio: { targets: auTargets.value, label: '批量音频快检' },
+    pelican: { targets: plTargets.value, label: '批量绘图测试' },
   }[mode]
-  if (active.value) return
-  active.value = true
-  stop.value = false
-  error.value = notice.value = ''
-  const outcomes: Outcome[] = []
+  if (batch.value || batchSaving.value || batchDisabled.value || !targets.length) return
   const options = testOptions.value
+  const controller = new AbortController()
+  const ids = targets.map(a => a.account_id)
+  activeBatch.value = { label, total: ids.length, finished: 0, stopping: false, controller }
+  const task = activeBatch.value
+  error.value = notice.value = ''
   try {
-    for (const target of targets) {
-      if (stop.value) break
-      const account = snapshot.value?.accounts.find(a => a.account_id === target.account_id)
-      outcomes.push(account ? await testAccount(mode, account, options) : { kind: 'skipped' })
-    }
-    const summary = batchSummary(label, outcomes, targets.length - outcomes.length)
+    const outcomes = await runAccountBatch(ids, options.concurrency, controller.signal, async id => {
+      const account = accountsById.value.get(id)
+      return account ? testAccount(mode, account, options, controller.signal) : { kind: 'skipped' }
+    }, finished => { task.finished = finished })
+    const summary = batchSummary(label, outcomes, ids.length - outcomes.length)
     if (summary.ok) notice.value = summary.text
     else error.value = summary.text
+  } catch (e) {
+    error.value = (e as Error).message
   } finally {
-    active.value = false
+    activeBatch.value = undefined
     await refresh(false, true)
   }
 }
@@ -514,19 +559,27 @@ onUpdated(() => {
       <div v-if="error" class="global-flash" data-tone="warning" role="alert"><UiIcon name="alert" /><span class="notice-message">{{ error }}</span><button class="notice-close" aria-label="隐藏错误提示" @click="error=''">×</button></div>
       <div v-if="notice" class="global-flash success" role="status"><UiIcon name="check-circle" /><span class="notice-message">{{ notice }}</span><button class="notice-close" aria-label="隐藏提示" @click="notice=''">×</button></div>
       <div v-if="modelErrors[activeKey]" class="global-flash" role="alert">{{ modelErrors[activeKey] }}</div>
+      <div v-if="batchError" class="global-flash scope-note" data-tone="warning" role="alert">
+        {{ batchError }}<button type="button" @click="syncBatchPreference()">重新读取</button>
+      </div>
+      <div v-if="activeBatch" class="global-flash batch-progress" role="status">
+        <span>{{ activeBatch.label }} · 并发 {{ batchPreference.concurrency }}</span>
+        <progress :value="activeBatch.finished" :max="activeBatch.total" aria-label="批量进度" />
+        <span class="mono">{{ activeBatch.stopping ? '正在停止' : '已处理' }} {{ activeBatch.finished }} / {{ activeBatch.total }}</span>
+        <ZButton v-if="tab === 'settings'" type="danger" variant="plain" :disabled="activeBatch.stopping" @click="stopBatch">停止后续测试</ZButton>
+      </div>
       <div v-if="!snapshot" class="card empty" role="status">{{ loading ? '正在读取账号目录…' : '账户数据尚未加载，请点击刷新' }}</div>
       <section v-if="snapshot && (tab==='candy' || tab==='tibo')" :key="textMode" :id="textMode+'-panel'" role="tabpanel" :aria-labelledby="'tab-'+textMode">
         <form id="toolbar" class="card toolbar" @submit.prevent="runBatch(textMode)">
           <label class="field"><span class="field-label">列表分组</span><span class="native-select"><select v-model="listGroupId" aria-label="列表分组" :disabled="batch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
-          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" :disabled="batch || plBatch" aria-label="客户端 Key"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
-          <ModelPicker v-model="model" label="测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
+          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" :disabled="batch" aria-label="客户端 Key"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
+          <ModelPicker v-model="model" label="测试模型" :disabled="batch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
           <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" :disabled="batch" aria-label="推理强度"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
           <label class="field"><span class="field-label">每账户次数</span><input v-model="runs" class="mono" type="number" min="1" max="10" step="1" :disabled="batch" aria-label="每账户次数" required /></label>
-          <ZButton type="danger" variant="plain" v-if="batch" @click="stopBatch=true"><UiIcon name="square" />停止后续测试</ZButton>
-          <ZButton type="primary" native-type="submit" v-else :disabled="!key || !model.trim() || !textTargets.length || !displayed.length || busy.length>0">
-            <template v-if="!selectableAccounts.length">无可测账号</template>
-            <template v-else><UiIcon name="play" />{{ textPage.selected.length ? '测试所选' : '测试全部' }}<span class="mono">{{ textTargets.length }}</span></template>
-          </ZButton>
+          <BatchControls :concurrency="batchPreference.concurrency" :active="activeBatch" :saving="batchSaving"
+            :count="textTargets.length" :selected="!!textPage.selected.length"
+            :disabled="batchDisabled"
+            @change="syncBatchPreference" @stop="stopBatch" />
           <div class="tools-note">
             <span>使用账号代理，消耗所选 Key 的额度。<template v-if="textRows.some(row => row.score.historical)">「历史」表示当前配置暂无有效回答，显示本题所有配置的{{ rateLabel }}。</template></span>
             <details class="problem">
@@ -599,18 +652,17 @@ onUpdated(() => {
       </section>
       <section v-if="snapshot && tab==='pelican'" id="pelican-panel" role="tabpanel" aria-labelledby="tab-pelican">
         <form id="pl-toolbar" class="card toolbar" @submit.prevent="runBatch('pelican')">
-          <label class="field"><span class="field-label">列表分组</span><span class="native-select"><select v-model="listGroupId" aria-label="列表分组" :disabled="plBatch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
-          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" aria-label="客户端 Key" :disabled="plBatch || batch"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
-          <ModelPicker v-model="model" label="绘图测试模型" :disabled="batch || plBatch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
-          <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" aria-label="推理强度" :disabled="plBatch"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
-          <label class="field"><span class="field-label">题目</span><span class="native-select"><select v-model="variant" aria-label="绘图题目" :disabled="plBatch"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
-          <ZButton type="danger" variant="plain" v-if="plBatch" @click="plStop=true"><UiIcon name="square" />停止后续测试</ZButton>
-          <ZButton type="primary" native-type="submit" v-else :disabled="!key || !model.trim() || !plTargets.length || !displayed.length || busy.length>0 || clearing">
-            <template v-if="!selectableAccounts.length">无可测账号</template>
-            <template v-else><UiIcon name="play" />{{ plSelected.length ? '测试所选' : '测试全部' }}<span class="mono">{{ plTargets.length }}</span></template>
-          </ZButton>
+          <label class="field"><span class="field-label">列表分组</span><span class="native-select"><select v-model="listGroupId" aria-label="列表分组" :disabled="batch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
+          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" aria-label="客户端 Key" :disabled="batch"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
+          <ModelPicker v-model="model" label="绘图测试模型" :disabled="batch || !key" :models="modelLists[key] || []" :loading="pending.has(key)" />
+          <label class="field"><span class="field-label">推理强度</span><span class="native-select"><select v-model="effort" aria-label="推理强度" :disabled="batch"><option v-for="v in effortOptions" :key="v.value" :value="v.value">{{ v.label }}</option></select></span></label>
+          <label class="field"><span class="field-label">题目</span><span class="native-select"><select v-model="variant" aria-label="绘图题目" :disabled="batch"><option v-for="v in snapshot.pelican_variants" :key="v.id" :value="v.id">{{ v.label }}</option></select></span></label>
+          <BatchControls :concurrency="batchPreference.concurrency" :active="activeBatch" :saving="batchSaving"
+            :count="plTargets.length" :selected="!!plSelected.length"
+            :disabled="batchDisabled"
+            @change="syncBatchPreference" @stop="stopBatch" />
           <div class="tools-note">
-            <span>使用账号代理，消耗所选 Key 的额度。</span>
+            <span>绘图消耗所选 Key 的额度。停止提交后，已入队的任务会继续执行。</span>
             <details class="problem">
               <summary><UiIcon name="chevron-right" class="chev" />查看题目</summary>
               <div class="problem-body">
@@ -622,10 +674,10 @@ onUpdated(() => {
         </form>
         <section class="card accounts" aria-label="账户绘图测试结果">
           <AccountListHeader v-model:page="page" :size="pageSize" v-model:status="accountStatus" v-model:search="search" v-model:masked="masked" :accounts="visibleAccounts">
-            <ZButton type="danger" variant="plain" :disabled="plBatch || clearing || !!busy.length || snapshot.accounts.some(a => a.pelican_running) || !snapshot.accounts.length" @click="clearDialog?.showModal()"><UiIcon name="trash" />清空绘图历史</ZButton>
+            <ZButton type="danger" variant="plain" :disabled="batch || clearing || !!busy.length || snapshot.accounts.some(a => a.pelican_running) || !snapshot.accounts.length" @click="clearDialog?.showModal()"><UiIcon name="trash" />清空绘图历史</ZButton>
           </AccountListHeader>
           <div class="list-head">
-            <label class="select-cell"><input type="checkbox" :aria-label="'选择筛选范围内全部 '+selectableAccounts.length+' 个可测试账号'" title="跨页全选筛选范围内的可测试账号" :checked="plAllSelected" :indeterminate="plSomeSelected" :disabled="plBatch || !selectableAccounts.length" @change="selectAllPelican(($event.target as HTMLInputElement).checked)" /><span class="compact-only">全选</span></label>
+            <label class="select-cell"><input type="checkbox" :aria-label="'选择筛选范围内全部 '+selectableAccounts.length+' 个可测试账号'" title="跨页全选筛选范围内的可测试账号" :checked="plAllSelected" :indeterminate="plSomeSelected" :disabled="batch || !selectableAccounts.length" @change="selectAllPelican(($event.target as HTMLInputElement).checked)" /><span class="compact-only">全选</span></label>
             <div>账号</div><div>最近结果</div><div>画面预览</div>
             <div>检测时间（北京时间）</div><div class="center">操作</div>
             <span class="compact-only">时间为北京时间</span>
@@ -635,7 +687,7 @@ onUpdated(() => {
           <div v-else-if="pageLoading && !displayed.length" class="empty" role="status">正在读取第 {{ page }} 页…</div>
           <article v-for="a in displayed" :key="a.account_id" class="row">
             <div class="list-row row-main" @click="openHistory(a)">
-              <label class="select-cell" @click.stop><input type="checkbox" :checked="plSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || plBatch" @change="plSelected=toggle(plSelected,a.account_id)" /></label>
+              <label class="select-cell" @click.stop><input type="checkbox" :checked="plSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="plSelected=toggle(plSelected,a.account_id)" /></label>
               <AccountInfo :account="a" :last="time(lastPelican(a)?.time)" :next="nextInspectionTime(a)"
                 @history="openHistory(a)" />
               <div class="latest">
@@ -659,7 +711,7 @@ onUpdated(() => {
                 <PelicanPreview v-if="lastPelican(a)?.status==='completed'" :key="lastPelican(a)!.id" :result="lastPelican(a)!" :load="() => loadPage(a,lastPelican(a)!)" @open="openPelican($event,a,lastPelican(a)!)" />
                 <span v-else class="none">—</span>
               </div>
-              <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || plBatch || clearing" @click.stop="runSingle('pelican', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</ZButton>
+              <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || !model.trim() || batch || clearing" @click.stop="runSingle('pelican', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'play'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '测试中' : '测试' }}</ZButton>
             </div>
           </article>
           <ZPagination v-if="visibleAccounts.length > pageSizes[0]" v-model:current-page="page" v-model:page-size="pageSize"
@@ -681,15 +733,14 @@ onUpdated(() => {
       </section>
       <section v-if="snapshot && tab==='audio'" id="audio-panel" role="tabpanel" aria-labelledby="tab-audio">
         <form id="audio-toolbar" class="card toolbar" @submit.prevent="runBatch('audio')">
-          <label class="field"><span class="field-label">列表分组</span><span class="native-select"><select v-model="listGroupId" aria-label="列表分组" :disabled="auBatch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
-          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" :disabled="batch || plBatch || auBatch" aria-label="客户端 Key"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
+          <label class="field"><span class="field-label">列表分组</span><span class="native-select"><select v-model="listGroupId" aria-label="列表分组" :disabled="batch"><option v-for="g in groupOptions" :key="g.value" :value="g.value">{{ g.label }}</option></select></span></label>
+          <label class="field key-field"><span class="field-label">客户端 Key</span><span class="native-select"><select v-model="key" :disabled="batch" aria-label="客户端 Key"><option v-if="!keyOptions.length" value="">暂无可用 Key</option><option v-for="k in keyOptions" :key="k.value" :value="k.value">{{ k.label }}</option></select></span></label>
           <label class="field"><span class="field-label">探测模型（固定）</span><input class="mono" :value="audioModel + ' / low'" readonly aria-label="探测模型" /></label>
           <label class="field"><span class="field-label">样本规格</span><input class="mono" value="audio-A1 · 0.5s WAV" readonly aria-label="样本规格" /></label>
-          <ZButton type="danger" variant="plain" v-if="auBatch" @click="auStop=true"><UiIcon name="square" />停止后续快检</ZButton>
-          <ZButton type="primary" native-type="submit" v-else :disabled="!key || !auTargets.length || !displayed.length || busy.length>0">
-            <template v-if="!selectableAccounts.length">无可测账号</template>
-            <template v-else><UiIcon name="play" />{{ auSelected.length ? '快检所选' : '快检全部' }}<span class="mono">{{ auTargets.length }}</span></template>
-          </ZButton>
+          <BatchControls :concurrency="batchPreference.concurrency" :active="activeBatch" :saving="batchSaving"
+            :count="auTargets.length" :selected="!!auSelected.length" audio
+            :disabled="batchDisabled"
+            @change="syncBatchPreference" @stop="stopBatch" />
           <div class="tools-note">
             <span>每个账号仅发送 1 次独立无状态探测请求，不重试、不保存音频数据与原始错误正文。</span>
             <details class="problem">
@@ -708,7 +759,7 @@ onUpdated(() => {
         <section id="audio-credentials" class="card accounts" aria-label="账户音频快检结果">
           <AccountListHeader v-model:page="page" :size="pageSize" v-model:status="accountStatus" v-model:search="search" v-model:masked="masked" :accounts="visibleAccounts" />
           <div class="list-head">
-            <label class="select-cell"><input type="checkbox" :aria-label="'选择筛选范围内全部 '+selectableAccounts.length+' 个可测试账号'" title="跨页全选筛选范围内的可测试账号" :checked="auAllSelected" :indeterminate="auSomeSelected" :disabled="auBatch || !selectableAccounts.length" @change="selectAllAudio(($event.target as HTMLInputElement).checked)" /><span class="compact-only">全选</span></label>
+            <label class="select-cell"><input type="checkbox" :aria-label="'选择筛选范围内全部 '+selectableAccounts.length+' 个可测试账号'" title="跨页全选筛选范围内的可测试账号" :checked="auAllSelected" :indeterminate="auSomeSelected" :disabled="batch || !selectableAccounts.length" @change="selectAllAudio(($event.target as HTMLInputElement).checked)" /><span class="compact-only">全选</span></label>
             <div>账号</div><div>最近结果</div><div>最近 20 次</div>
             <div>检测时间（北京时间）</div><div class="center">自动巡检</div><div class="center">操作</div>
             <span class="compact-only">时间为北京时间</span>
@@ -718,7 +769,7 @@ onUpdated(() => {
           <div v-else-if="pageLoading && !displayed.length" class="empty" role="status">正在读取第 {{ page }} 页…</div>
           <article v-for="a in displayed" :key="a.account_id" class="row">
             <div class="list-row row-main" @click="openHistory(a)">
-              <label class="select-cell" @click.stop><input type="checkbox" :checked="auSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || auBatch" @change="auSelected=toggle(auSelected,a.account_id)" /></label>
+              <label class="select-cell" @click.stop><input type="checkbox" :checked="auSelected.includes(a.account_id)" :aria-label="'选择 '+a.name" :disabled="!a.enabled || batch" @change="auSelected=toggle(auSelected,a.account_id)" /></label>
               <AccountInfo :account="a" :last="time(lastAudio(a)?.time)" :next="nextInspectionTime(a)"
                 @history="openHistory(a)" />
               <div class="latest">
@@ -751,7 +802,7 @@ onUpdated(() => {
                   </label>
                 </div>
               </div>
-              <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || auBatch" @click.stop="runSingle('audio', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'audio'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '快检中' : '快检' }}</ZButton>
+              <ZButton class="test-button" size="small" type="primary" variant="plain" :disabled="busyAccount(a) || !a.enabled || !key || batch" @click.stop="runSingle('audio', a)"><UiIcon :name="busyAccount(a) ? 'loader' : 'audio'" :class="{spin:busyAccount(a)}" />{{ busyAccount(a) ? '快检中' : '快检' }}</ZButton>
             </div>
           </article>
           <ZPagination v-if="visibleAccounts.length > pageSizes[0]" v-model:current-page="page" v-model:page-size="pageSize"

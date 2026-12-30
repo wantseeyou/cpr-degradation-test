@@ -32,6 +32,9 @@ mod inspection;
 mod snapshot;
 
 const MAX_CONCURRENT_PELICANS: usize = 6;
+// CPR 管理页最多同时发出 8 个请求，批量测试保留两个位置供刷新和查看历史。
+const MAX_BATCH_CONCURRENCY: usize = 6;
+const BATCH_SETTINGS: &str = "batch-settings";
 const RECONCILE_MAX_RESIDENT: Duration = Duration::from_secs(1200);
 const PELICAN_ACCEPT_MIN_BUDGET: Duration = Duration::from_secs(660);
 
@@ -42,6 +45,8 @@ pub(crate) struct PelicanJob {
     effort: String,
     variant: &'static pelican::PelicanVariant,
     run_id: String,
+    /// 提交时的批量并发上限；旧客户端和单次绘图仍使用原队列容量。
+    concurrency: usize,
     _guard: Guard,
 }
 
@@ -57,8 +62,13 @@ impl PelicanQueue {
         self.notify.notify_one();
     }
 
-    fn pop(&self) -> Option<PelicanJob> {
-        self.jobs.lock().unwrap().pop_front()
+    /// 绘图请求入队即返回，实际生成时仍须按队首任务的并发数限流，不能一次启动整批。
+    fn pop(&self, active: usize) -> Option<PelicanJob> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if active >= jobs.front()?.concurrency {
+            return None;
+        }
+        jobs.pop_front()
     }
 
     async fn notified(&self) {
@@ -88,6 +98,8 @@ pub fn registration() -> ManagementRegistration {
         ("POST", "pelican-page"),
         ("POST", "pelican-clear"),
         ("POST", "audio-run"),
+        ("GET", "batch-settings"),
+        ("POST", "batch-settings"),
         ("POST", "settings"),
         ("POST", "account"),
         ("POST", "import"),
@@ -504,6 +516,38 @@ async fn repair_legacy(
     Ok(())
 }
 
+/// 手动批量的并发数与巡检并发数分开校验，非法值不能放大付费请求数。
+fn batch_concurrency(value: &Value) -> Result<usize, PluginFault> {
+    value
+        .as_u64()
+        .filter(|n| (1..=MAX_BATCH_CONCURRENCY as u64).contains(n))
+        .map(|n| n as usize)
+        .ok_or_else(|| fault("批量并发数必须是 1–6 的整数"))
+}
+
+/// 单独保存手动测试偏好，不依赖巡检 Key，也不写入巡检版本或触发重排。
+async fn batch_settings(host: &HostClient, input: Option<&Value>) -> Result<Value, PluginFault> {
+    let (version, saved) = get(host, BATCH_SETTINGS).await?;
+    let Some(input) = input else {
+        // 首次升级沿用逐账号执行，只有主动选过并发数才提速。
+        let limit = if version.is_none() {
+            1
+        } else {
+            batch_concurrency(&saved["concurrency"])?
+        };
+        return Ok(json!({"version": version, "concurrency": limit}));
+    };
+    let limit = batch_concurrency(&input["concurrency"])?;
+    if input.get("version") != Some(&json!(version)) {
+        return Err(PluginFault::new(
+            ErrorCode::Conflict,
+            "批量并发数已被修改，请刷新后重试",
+        ));
+    }
+    let version = put(host, BATCH_SETTINGS, version, json!({"concurrency": limit})).await?;
+    Ok(json!({"version": version, "concurrency": limit}))
+}
+
 async fn route(
     call: &TypedCall<ManagementRequest>,
     running: Running,
@@ -536,6 +580,8 @@ async fn route(
         }
         ("POST", "account-page") => browse::summaries(host, &body).await,
         ("POST", "history-page") => browse::history(host, &body).await,
+        ("GET", "batch-settings") => batch_settings(host, None).await,
+        ("POST", "batch-settings") => batch_settings(host, Some(&body)).await,
         ("POST", "group-names") => crate::groups::names(host, &body).await,
         ("GET", "relay-hours") => crate::hours::manage(host, None).await,
         ("POST", "relay-hours") => {
@@ -662,6 +708,11 @@ async fn route(
             Ok(json!({"completed":true, "records":records}))
         }
         ("POST", "pelican-run") => {
+            let concurrency = body
+                .get("batch_concurrency")
+                .map(batch_concurrency)
+                .transpose()?
+                .unwrap_or(MAX_CONCURRENT_PELICANS);
             let client_key_id = text(&body, "client_key_id")?;
             let model = text(&body, "model")?;
             validate_effort(&body)?;
@@ -694,6 +745,7 @@ async fn route(
                     effort: effort.into(),
                     variant,
                     run_id: run_id.into(),
+                    concurrency,
                     _guard: guard,
                 });
                 return Ok(json!({"queued": true, "run_id": run_id}));
@@ -1413,7 +1465,7 @@ pub async fn reconcile(
 
         if accepting {
             while pelican_tasks.len() < MAX_CONCURRENT_PELICANS {
-                let Some(job) = queue.pop() else {
+                let Some(job) = queue.pop(pelican_tasks.len()) else {
                     break;
                 };
                 let task_host = host.clone();
@@ -1865,6 +1917,26 @@ mod tests {
         assert!(parts[2].starts_with('4'));
         assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
     }
+    /// 验证手动并发边界，避免把巡检允许的更高并发直接用于管理页。
+    #[test]
+    fn batch_limit_rejects_invalid_or_inspection_only_values() {
+        for n in 1..=6 {
+            assert_eq!(batch_concurrency(&json!(n)).unwrap(), n);
+        }
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(7),
+            json!(10),
+            json!(1.5),
+            json!("3"),
+            Value::Null,
+        ] {
+            assert!(batch_concurrency(&invalid).is_err());
+        }
+    }
+
+    /// 已达本批上限时任务留在队列并持有账号锁，空位释放后再开始生成。
     #[test]
     fn pelican_queue_holds_guard_until_job_drops() {
         let running: Running = Default::default();
@@ -1877,10 +1949,12 @@ mod tests {
             effort: "low".into(),
             variant: pelican::find_variant("all-in-one").unwrap(),
             run_id: "run-1".into(),
+            concurrency: 2,
             _guard: guard,
         });
+        assert!(queue.pop(2).is_none());
         assert!(acquire(running.clone(), "acct-1", RunKind::Pelican).is_err());
-        let popped = queue.pop().unwrap();
+        let popped = queue.pop(1).unwrap();
         assert_eq!(popped.account_id, "acct-1");
         assert!(acquire(running.clone(), "acct-1", RunKind::Candy).is_err());
         drop(popped);
